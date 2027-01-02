@@ -763,6 +763,7 @@ struct Inner {
     isp_has_password: bool,
     has_upload_key: bool,
     sources_rev: u64,
+    sync_preview: Option<sync_ops::Approval>,
     preview_cache: Option<(String, bool, Instant, subscription::Fetched)>,
     preview_cache_epoch: u64,
     last_net_resume: Option<Instant>,
@@ -891,11 +892,9 @@ type CfSpeedtest = Arc<dyn Fn(&[cfip::Cidr4], &SpeedtestOptions) -> Vec<cfip::Ip
 fn mask_url(u: &str) -> String {
     match url::Url::parse(u) {
         Ok(p) => {
-            let first = p.path_segments().and_then(|mut s| s.next()).filter(|s| !s.is_empty());
-            match first {
-                Some(f) => format!("{}://{}/{}/••••••••", p.scheme(), p.host_str().unwrap_or(""), f),
-                None => format!("{}://{}/••••••••", p.scheme(), p.host_str().unwrap_or("")),
-            }
+            let masked = format!("{}://{}/••••••••", p.scheme(), p.host_str().unwrap_or(""));
+            drop(zeroize::Zeroizing::new(String::from(p)));
+            masked
         }
         Err(_) => "••••••••".into(),
     }
@@ -1490,11 +1489,20 @@ impl Ctl {
     // ── state ──
 
     fn all_nodes_with_source(g: &Inner) -> (Vec<Node>, HashMap<String, String>) {
-        // own first, then third-party in settings order; unique tags across sources
+        Self::nodes_with_sources(&g.settings, &g.parsed, None)
+    }
+
+    // The effective pool used by configuration generation, optionally with
+    // a saved profile's enabled-source set as it would be applied.
+    pub(crate) fn nodes_with_sources(
+        settings: &Settings,
+        parsed: &BTreeMap<String, Vec<Node>>,
+        profile: Option<&[String]>,
+    ) -> (Vec<Node>, HashMap<String, String>) {
         let mut out = Vec::new();
         let mut src_ids = Vec::new();
-        for m in g.settings.sources.iter().filter(|m| m.enabled) {
-            if let Some(ns) = g.parsed.get(&m.id) {
+        for m in settings.sources.iter().filter(|m| profile.map_or(m.enabled, |ids| ids.contains(&m.id))) {
+            if let Some(ns) = parsed.get(&m.id) {
                 for n in ns {
                     out.push(n.clone());
                     src_ids.push(m.id.clone());
@@ -2565,11 +2573,11 @@ impl Ctl {
                 .zip(nodes.iter().cloned())
                 .map(|(sync_id, node)| crate::manual::ManualRecord { sync_id, node })
                 .collect();
-            let body = crate::manual::encode_records(&records);
-            if body.len() > MAX_IMPORT {
+            let body = Secret::new(crate::manual::encode_records(&records));
+            if body.expose().len() > MAX_IMPORT {
                 return Err(Self::manual_err("手动节点数据超过备份大小限制"));
             }
-            Some(Secret::new(body))
+            Some(body)
         };
         // data_ops serializes edits to the body. Keep inner from snapshot through
         // publication as well, including while the two writes can still roll back.
@@ -3377,24 +3385,12 @@ impl Ctl {
                     return Err(code("ISP_ENTRY_GROUP_MISSING", "entry group missing"));
                 }
             }
-            match isp.scope.as_str() {
-                "own" => {
-                    if !g.settings.sources.iter().any(|m| m.enabled && m.is_own()) {
-                        return Err(code("ISP_SCOPE_NO_OWN", "no enabled own source for scope=own"));
-                    }
-                }
-                "sources" => {
-                    let valid_src =
-                        isp.entry_sources.iter().any(|id| g.settings.sources.iter().any(|m| m.enabled && m.id == *id));
-                    if !valid_src {
-                        return Err(code("ISP_SCOPE_NO_SOURCES", "no enabled entry source for scope=sources"));
-                    }
-                }
-                _ => {
-                    if !g.settings.sources.iter().any(|m| m.enabled) {
-                        return Err(code("ISP_SCOPE_NO_ENABLED", "no enabled source for scope=all"));
-                    }
-                }
+            if !g.settings.sources.iter().any(|m| isp.eligible_entry_source(m)) {
+                return Err(match isp.scope.as_str() {
+                    "own" => code("ISP_SCOPE_NO_OWN", "no enabled own source for scope=own"),
+                    "sources" => code("ISP_SCOPE_NO_SOURCES", "no enabled entry source for scope=sources"),
+                    _ => code("ISP_SCOPE_NO_ENABLED", "no enabled source for scope=all"),
+                });
             }
         }
         let isp_has_password = match password {
@@ -3574,7 +3570,7 @@ impl Ctl {
                 remaining = remaining
                     .checked_sub(value.expose().len())
                     .ok_or_else(|| export_error(backup::PLAINTEXT_TOO_LARGE.into()))?;
-                Ok(Some(value.expose().to_owned()))
+                Ok(Some(value.into_string()))
             };
             for m in &settings.sources {
                 let required = (m.enabled && m.last_error.as_deref() != Some(RESTORED_WITHOUT_CONTENT))
@@ -3696,16 +3692,17 @@ impl Ctl {
         // explicit deletes, so a settings-only restore cannot reuse old data.
         let mut changes = Vec::new();
         let mut stage = |big, key: String, value: Option<String>| -> Result<(), UserError> {
+            let after = value.map(Secret::new);
             let before = self.read_backup_secret(big, &key)?;
-            changes.push(SecretChange { big, key, before, after: value.map(Secret::new) });
+            changes.push(SecretChange { big, key, before, after });
             Ok(())
         };
         for id in ids {
             stage(false, key_url(&id), secrets.urls.remove(&id))?;
             stage(true, key_body(&id), secrets.bodies.remove(&id))?;
         }
-        stage(false, keys::UPLOAD_KEY.into(), secrets.upload_key)?;
-        stage(false, keys::ISP_PASSWORD.into(), secrets.isp_password)?;
+        stage(false, keys::UPLOAD_KEY.into(), secrets.upload_key.take())?;
+        stage(false, keys::ISP_PASSWORD.into(), secrets.isp_password.take())?;
         for (i, c) in changes.iter().enumerate() {
             if self.write_secret_change(c, false).is_err() {
                 // A failing write may already have changed its target.

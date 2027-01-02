@@ -3,7 +3,8 @@
 use crate::error::{Error, Result};
 use crate::links::b64_any;
 use crate::node::{parse_port, parse_server, Node, NodeKind};
-use base64::engine::general_purpose::STANDARD;
+use crate::secrets::SecretBytes;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -60,11 +61,17 @@ pub fn normalize_key(raw: &str, what: &str) -> Result<String> {
     if t.contains(char::is_whitespace) {
         return Err(perr(&format!("invalid {what}")));
     }
-    let bytes = b64_any(t).ok_or_else(|| perr(&format!("invalid {what}")))?;
-    if bytes.len() != 32 {
+    // A key has a fixed decoded length. Decode directly into one wiping
+    // buffer, including on partial writes by a rejected alphabet.
+    let mut bytes = SecretBytes([0u8; 32]);
+    let len = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+        .iter()
+        .find_map(|e| e.decode_slice(t, &mut bytes.0).ok())
+        .ok_or_else(|| perr(&format!("invalid {what}")))?;
+    if len != bytes.0.len() {
         return Err(perr(&format!("{what} must be 32 bytes")));
     }
-    Ok(STANDARD.encode(bytes))
+    Ok(STANDARD.encode(bytes.0.as_slice()))
 }
 
 fn ip_prefix(raw: &str) -> Result<(IpAddr, u8)> {

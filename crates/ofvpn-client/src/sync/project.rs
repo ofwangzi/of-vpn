@@ -1,4 +1,4 @@
-use super::{model::*, SyncResult, INVALID_PAYLOAD};
+use super::{model::*, publication::Redactions, SyncResult, INVALID_PAYLOAD};
 use crate::{
     manual::{ManualRecord, MANUAL_SOURCE},
     settings::{Settings, SourceMeta},
@@ -140,8 +140,13 @@ pub fn project_payload(
     mut inline: impl FnMut(&SourceMeta) -> SyncResult<Option<String>>,
 ) -> SyncResult<SyncPayload> {
     let view = Projection { settings, nodes: node_index(settings, parsed, manual) };
-    let mut out = SyncPayload::default();
+    let mut out = SyncPayload {
+        secrets_excluded: !options.include_secrets,
+        local_aliases: settings.sync_aliases.clone(),
+        ..Default::default()
+    };
     for s in &settings.sources {
+        let sync_id = identity(&s.sync_id)?;
         let origin = if s.id == MANUAL_SOURCE { "manual" } else { s.origin.as_str() };
         let (url, body) = match origin {
             "url" if options.include_secrets => (url(s)?, None),
@@ -150,7 +155,7 @@ pub fn project_payload(
             _ => return Err(INVALID_PAYLOAD),
         };
         out.sources.push(SyncSource {
-            sync_id: identity(&s.sync_id)?,
+            sync_id,
             name: s.name.clone(),
             kind: if s.is_own() { "self" } else { "third" }.into(),
             origin: origin.into(),
@@ -229,6 +234,12 @@ pub fn project_payload(
         .filter(|g| g.source_subscription.is_some())
         .filter_map(|g| group_ref(g, settings))
         .collect();
+    // Cached and inline nodes can supply credentials pasted into a label
+    // even when the export has no permission to fetch a URL or body.
+    let mut labels = Redactions::default();
+    labels.include_nodes(parsed.values().flatten().map(|n| &n.kind));
+    labels.include_nodes(manual.iter().map(|r| &r.node.kind));
+    out.sanitize(labels);
     Ok(out)
 }
 

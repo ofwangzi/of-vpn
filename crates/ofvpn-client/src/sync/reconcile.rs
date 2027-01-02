@@ -3,58 +3,120 @@
 use super::{
     merge::{Aliases, SyncChange, SyncMergePreview},
     model::*,
+    SyncResult, INVALID_PAYLOAD,
 };
 use crate::manual;
 use ofvpn_core::{
+    node::Node,
     rules::RuleKind,
     subscription::{parse_any, validate_subscription_url},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use zeroize::{Zeroize, Zeroizing};
 
 fn change(kind: SyncKind, id: &str, label: &str) -> SyncChange {
     SyncChange { kind, sync_id: id.into(), label: label.into() }
 }
 
-fn identity(s: &SyncSource) -> Option<(String, String, String)> {
-    let endpoint = match s.origin.as_str() {
+// Consume the parser's allocation so there is no ordinary String copy of a
+// normalized subscription URL, including when reconciliation exits early.
+fn endpoint(s: &SyncSource) -> Option<Zeroizing<String>> {
+    match s.origin.as_str() {
         "url" => {
             let mut url = validate_subscription_url(s.url.as_deref()?, true).ok()?;
             url.set_fragment(None);
-            url.to_string()
+            Some(Zeroizing::new(url.into()))
         }
-        "manual" => String::new(),
-        _ => return None,
-    };
-    Some((s.kind.clone(), s.origin.clone(), endpoint))
+        "manual" => Some(Zeroizing::new(String::new())),
+        _ => None,
+    }
 }
 
-fn unsafe_source(s: &SyncSource, http: bool) -> bool {
+type IdMap = BTreeMap<String, String>;
+
+/// Reserve exact and durable matches (including deletes) before consulting
+/// mutable attributes. No two rows may ever acquire the same identity.
+fn match_ids<'a>(
+    local: impl Iterator<Item = (&'a str, usize)>,
+    remote: impl Iterator<Item = (&'a str, Option<usize>)>,
+    known: &mut IdMap,
+    equivalent: impl Fn(usize, usize) -> bool,
+) -> SyncResult<()> {
+    let local: HashMap<_, _> = local.collect();
+    let mut reserved = HashSet::new();
+    let mut unmatched = Vec::new();
+    for (id, index) in remote {
+        if let Some(target) = known.get(id) {
+            if local.contains_key(id) || !reserved.insert(target.clone()) {
+                return Err(INVALID_PAYLOAD);
+            }
+        } else if index.is_none() || local.contains_key(id) {
+            if !reserved.insert(id.to_owned()) {
+                return Err(INVALID_PAYLOAD);
+            }
+        } else if let Some(index) = index {
+            unmatched.push((id, index));
+        }
+    }
+    let mut matched = HashSet::new();
+    for (id, index) in unmatched {
+        let mut candidates = local.iter().filter(|&(&key, &i)| !reserved.contains(key) && equivalent(i, index));
+        if let Some((&target, _)) = candidates.next() {
+            if candidates.next().is_some() || !matched.insert(target) || known.contains_key(target) {
+                return Err(INVALID_PAYLOAD);
+            }
+            known.insert(id.to_owned(), target.to_owned());
+        }
+    }
+    Ok(())
+}
+
+// Inspect each incoming inline source once. The same nodes supply both the
+// security checks and the credentials that must be scrubbed from labels.
+impl SyncPayload {
+    pub(super) fn inline_nodes(&self) -> HashMap<String, Vec<Node>> {
+        self.sources
+            .iter()
+            .filter(|s| s.origin == "inline")
+            .filter_map(|s| {
+                let body = s.body.as_deref()?;
+                if body.len() > crate::ctl::MAX_IMPORT || manual::is_manual_body(body) {
+                    return None;
+                }
+                let (_, report) = parse_any(body).ok()?;
+                Some((s.sync_id.clone(), report.nodes))
+            })
+            .collect()
+    }
+}
+
+fn unsafe_source(s: &SyncSource, http: bool, inline: &HashMap<String, Vec<Node>>) -> bool {
     if s.allow_insecure {
         return true;
     }
     match s.origin.as_str() {
         "url" => {
             s.body.is_some()
-                || s.url
-                    .as_ref()
-                    .is_some_and(|v| v.len() > 2560 || v.trim() != v || validate_subscription_url(v, http).is_err())
+                || s.url.as_ref().is_some_and(|v| {
+                    v.len() > 2560
+                        || v.trim() != v
+                        || validate_subscription_url(v, http).map(|url| Zeroizing::new(String::from(url))).is_err()
+                })
         }
         "inline" => {
             s.url.is_some()
-                || s.body.as_ref().is_some_and(|body| {
-                    body.len() > crate::ctl::MAX_IMPORT
-                        || manual::is_manual_body(body)
-                        || parse_any(body).map_or(true, |(_, report)| {
-                            report.nodes.is_empty() || report.nodes.iter().any(|n| n.is_insecure())
-                        })
-                })
+                || (s.body.is_some()
+                    && inline
+                        .get(&s.sync_id)
+                        .is_none_or(|nodes| nodes.is_empty() || nodes.iter().any(Node::is_insecure)))
         }
         "manual" => s.url.is_some() || s.body.is_some() || s.kind != "third",
         _ => true,
     }
 }
 
-fn remap(payload: &mut SyncPayload, sources: &HashMap<String, String>, manual: &HashMap<String, String>) {
+pub(super) fn remap(payload: &mut SyncPayload, ids: &mut SyncAliases) -> SyncResult<()> {
+    let SyncAliases { sources, manual, rules, favorites } = ids;
     let source = |id: &mut String| {
         if let Some(local) = sources.get(id) {
             id.clone_from(local)
@@ -68,8 +130,24 @@ fn remap(payload: &mut SyncPayload, sources: &HashMap<String, String>, manual: &
             }
         }
     };
+    for s in &mut payload.sources {
+        source(&mut s.sync_id);
+    }
+    for n in &mut payload.manual_nodes {
+        if let Some(id) = manual.get(&n.sync_id) {
+            n.sync_id.clone_from(id);
+        }
+    }
     for n in &mut payload.favorites {
+        let incoming = super::merge::favorite_id(n);
         node(n);
+        let local = super::merge::favorite_id(n);
+        if incoming != local {
+            if favorites.get(&incoming).is_some_and(|id| id != &local) {
+                return Err(INVALID_PAYLOAD);
+            }
+            favorites.insert(incoming, local);
+        }
     }
     for p in &mut payload.profiles {
         for id in &mut p.sources {
@@ -80,6 +158,12 @@ fn remap(payload: &mut SyncPayload, sources: &HashMap<String, String>, manual: &
         }
     }
     for routing in std::iter::once(&mut payload.routing).chain(payload.profiles.iter_mut().map(|p| &mut p.routing)) {
+        for r in &mut routing.rules {
+            if let Some(id) = rules.get(&r.sync_id) {
+                r.sync_id.clone_from(id);
+            }
+            r.os_specific = r.kind == RuleKind::ProcessPath;
+        }
         for g in &mut routing.groups {
             for n in g.members.iter_mut().chain(g.manual_member.iter_mut()) {
                 node(n);
@@ -104,66 +188,129 @@ fn remap(payload: &mut SyncPayload, sources: &HashMap<String, String>, manual: &
             node(n);
         }
     }
+    for deletion in &mut payload.tombstones {
+        let map = match deletion.kind {
+            SyncKind::ManualNode => &*manual,
+            SyncKind::Source => &*sources,
+            SyncKind::Rule => &*rules,
+            SyncKind::Favorite => &*favorites,
+            _ => continue,
+        };
+        if let Some(local) = map.get(&deletion.sync_id) {
+            deletion.sync_id.clone_from(local);
+        }
+    }
+    payload.check_identities()
 }
 
 pub(super) fn prepare(
     local: &SyncPayload,
     remote: &mut SyncPayload,
+    inline: &HashMap<String, Vec<Node>>,
     first: bool,
     http: bool,
     preview: &mut SyncMergePreview,
-) -> Aliases {
+) -> SyncResult<Aliases> {
+    let mut ids = local.local_aliases.clone();
+    // Quarantine before looking for new logical matches. An unsafe row
+    // cannot establish an alias, even if its display name matches a local
+    // item. Restore existing rows so a three-way merge sees no deletion.
+    remote.sources.retain_mut(|s| {
+        let target = ids.sources.get(&s.sync_id).unwrap_or(&s.sync_id);
+        let existing = local.sources.iter().find(|old| &old.sync_id == target);
+        if !unsafe_source(s, http, inline) && !existing.is_some_and(|old| old.origin != s.origin || old.kind != s.kind)
+        {
+            return true;
+        }
+        preview.skipped_unsafe.push(change(SyncKind::Source, &s.sync_id, &s.name));
+        let Some(old) = existing else { return false };
+        let incoming = std::mem::take(&mut s.sync_id);
+        *s = old.clone();
+        s.sync_id = incoming;
+        true
+    });
+    remote.manual_nodes.retain_mut(|n| {
+        let unsafe_node = n.allow_insecure
+            || n.node().is_some_and(|node| {
+                node.protocol() != n.protocol || node.is_insecure() || manual::normalize_node(node).is_err()
+            });
+        if !unsafe_node {
+            return true;
+        }
+        preview.skipped_unsafe.push(change(SyncKind::ManualNode, &n.sync_id, &n.name));
+        let target = ids.manual.get(&n.sync_id).unwrap_or(&n.sync_id);
+        let Some(old) = local.manual_nodes.iter().find(|old| &old.sync_id == target) else { return false };
+        let incoming = std::mem::take(&mut n.sync_id);
+        *n = old.clone();
+        n.sync_id = incoming;
+        true
+    });
+    let tombstones =
+        |kind| remote.tombstones.iter().filter(move |t| t.kind == kind).map(|t| (t.sync_id.as_str(), None));
+    let left: Vec<_> = local.sources.iter().map(endpoint).collect();
+    let right: Vec<_> = remote.sources.iter().map(endpoint).collect();
+    match_ids(
+        local.sources.iter().enumerate().map(|(i, s)| (s.sync_id.as_str(), i)),
+        remote
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.sync_id.as_str(), Some(i)))
+            .chain(tombstones(SyncKind::Source)),
+        &mut ids.sources,
+        |i, j| {
+            let (a, b) = (&local.sources[i], &remote.sources[j]);
+            (first || b.origin == "manual")
+                && a.kind == b.kind
+                && a.origin == b.origin
+                && left[i].is_some()
+                && left[i] == right[j]
+        },
+    )?;
+    match_ids(
+        local.manual_nodes.iter().enumerate().map(|(i, n)| (n.sync_id.as_str(), i)),
+        remote
+            .manual_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.sync_id.as_str(), Some(i)))
+            .chain(tombstones(SyncKind::ManualNode)),
+        &mut ids.manual,
+        |i, j| first && local.manual_nodes[i].name == remote.manual_nodes[j].name,
+    )?;
+    match_ids(
+        local.routing.rules.iter().enumerate().map(|(i, r)| (r.sync_id.as_str(), i)),
+        remote
+            .routing
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.sync_id.as_str(), Some(i)))
+            .chain(tombstones(SyncKind::Rule)),
+        &mut ids.rules,
+        |i, j| {
+            let (a, b) = (&local.routing.rules[i], &remote.routing.rules[j]);
+            first && a.kind == b.kind && a.value.eq_ignore_ascii_case(&b.value)
+        },
+    )?;
     let mut aliases = Aliases::new();
-    let mut sources = HashMap::new();
-    let mut manual = HashMap::new();
-    let mut known = HashMap::new();
-    let mut seen = HashSet::new();
-    for s in &local.sources {
-        if let Some(k) = identity(s) {
-            known.entry(k).or_insert(&s.sync_id);
+    for (kind, map, rows) in [
+        (SyncKind::Source, &ids.sources, remote.sources.iter().map(|s| &s.sync_id).collect::<Vec<_>>()),
+        (SyncKind::Rule, &ids.rules, remote.routing.rules.iter().map(|r| &r.sync_id).collect()),
+        (SyncKind::ManualNode, &ids.manual, remote.manual_nodes.iter().map(|n| &n.sync_id).collect()),
+    ] {
+        for id in rows {
+            if let Some(target) = map.get(id) {
+                aliases.insert((kind, target.clone()), id.clone());
+            }
         }
     }
-    let mut incoming = HashMap::new();
-    remote.sources.retain_mut(|s| {
+    remap(remote, &mut ids)?;
+    for s in &mut remote.sources {
         let existing = local.sources.iter().find(|old| old.sync_id == s.sync_id);
-        if unsafe_source(s, http) || existing.is_some_and(|old| old.origin != s.origin || old.kind != s.kind) {
-            preview.skipped_unsafe.push(change(SyncKind::Source, &s.sync_id, &s.name));
-            // Quarantine is an absence of change even with a merge base.
-            if let Some(old) = existing {
-                *s = old.clone();
-                return true;
-            }
-            return false;
-        }
-        if let Some(k) = identity(s) {
-            if (first || s.origin == "manual") && existing.is_none() {
-                if let Some(&id) = known.get(&k) {
-                    aliases.insert((SyncKind::Source, id.clone()), s.sync_id.clone());
-                    sources.insert(s.sync_id.clone(), id.clone());
-                    s.sync_id.clone_from(id);
-                }
-            }
-            // With a common ancestor, independent IDs may legitimately
-            // share an endpoint. Collapsing them would fabricate a deletion.
-            if first {
-                match incoming.entry(k) {
-                    std::collections::hash_map::Entry::Occupied(prior) => {
-                        sources.insert(s.sync_id.clone(), String::clone(prior.get()));
-                        return false;
-                    }
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(s.sync_id.clone());
-                    }
-                }
-            }
-        }
-        if !seen.insert(s.sync_id.clone()) {
-            return false;
-        }
-        if let Some(old) = local.sources.iter().find(|old| old.sync_id == s.sync_id) {
-            if s.url.is_none() || (first && identity(s) == identity(old)) {
-                // Equivalent spelling/fragment differences must not evict
-                // the device's downloaded cache or prompt for a conflict.
+        if let Some(old) = existing {
+            if s.url.is_none() || (first && endpoint(s) == endpoint(old)) {
+                s.url.zeroize();
                 s.url.clone_from(&old.url);
             }
             if s.body.is_none() {
@@ -174,49 +321,18 @@ pub(super) fn prepare(
             s.enabled = false;
             preview.missing_refs.push(change(SyncKind::Source, &s.sync_id, "Missing source content"));
         }
-        true
-    });
-    remote.manual_nodes.retain_mut(|n| {
-        let mut existing = local.manual_nodes.iter().find(|old| old.sync_id == n.sync_id);
-        if first && existing.is_none() {
-            existing = local.manual_nodes.iter().find(|old| old.name == n.name);
-            if let Some(old) = existing {
-                aliases.insert((SyncKind::ManualNode, old.sync_id.clone()), n.sync_id.clone());
-                manual.insert(n.sync_id.clone(), old.sync_id.clone());
-                n.sync_id.clone_from(&old.sync_id);
-            }
-        }
-        let unsafe_node = n.allow_insecure
-            || n.node().is_some_and(|node| {
-                node.protocol() != n.protocol || node.is_insecure() || manual::normalize_node(node).is_err()
-            });
-        if unsafe_node || n.credentials.is_none() {
-            if unsafe_node {
-                preview.skipped_unsafe.push(change(SyncKind::ManualNode, &n.sync_id, &n.name));
-            } else {
-                preview.missing_refs.push(change(SyncKind::ManualNode, &n.sync_id, "Missing credentials"));
-            }
-            if let Some(old) = existing {
-                *n = old.clone();
-                return true;
-            }
-            return false;
-        }
-        true
-    });
-    for r in &mut remote.routing.rules {
-        r.os_specific = r.kind == RuleKind::ProcessPath;
-        if first && !local.routing.rules.iter().any(|v| v.sync_id == r.sync_id) {
-            if let Some(old) =
-                local.routing.rules.iter().find(|v| v.kind == r.kind && v.value.eq_ignore_ascii_case(&r.value))
-            {
-                aliases.insert((SyncKind::Rule, old.sync_id.clone()), r.sync_id.clone());
-                r.sync_id.clone_from(&old.sync_id);
-            }
-        }
     }
-    remap(remote, &sources, &manual);
-    aliases
+    remote.manual_nodes.retain_mut(|n| {
+        if n.credentials.is_some() {
+            return true;
+        }
+        preview.missing_refs.push(change(SyncKind::ManualNode, &n.sync_id, "Missing credentials"));
+        let Some(old) = local.manual_nodes.iter().find(|old| old.sync_id == n.sync_id) else { return false };
+        *n = old.clone();
+        true
+    });
+    remote.local_aliases = ids;
+    Ok(aliases)
 }
 
 fn available_nodes(local: &SyncPayload, payload: &SyncPayload) -> HashSet<NodeRef> {
@@ -225,8 +341,15 @@ fn available_nodes(local: &SyncPayload, payload: &SyncPayload) -> HashSet<NodeRe
         match s.origin.as_str() {
             "manual" => {
                 for n in &payload.manual_nodes {
-                    if let Some(node) = n.node() {
-                        known.insert(NodeRef::new(&s.sync_id, &n.name, &node, Some(n.sync_id.clone())));
+                    if n.credentials.is_some() {
+                        known.insert(NodeRef {
+                            source_sync_id: s.sync_id.clone(),
+                            name: n.name.clone(),
+                            protocol: n.protocol.clone(),
+                            host: n.host.clone(),
+                            port: n.port,
+                            manual_sync_id: Some(n.sync_id.clone()),
+                        });
                     }
                 }
             }

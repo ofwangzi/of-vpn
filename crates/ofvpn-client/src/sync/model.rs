@@ -12,9 +12,11 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const TOMBSTONE_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields, rename_all = "snake_case")]
 pub struct SyncExportOptions {
+    #[serde(alias = "includeSecrets")]
     pub include_secrets: bool,
+    #[serde(alias = "includeUiPrefs")]
     pub include_ui_prefs: bool,
 }
 
@@ -70,6 +72,7 @@ impl Serialize for SyncSource {
 
 impl Drop for SyncSource {
     fn drop(&mut self) {
+        self.name.zeroize();
         self.url.zeroize();
         self.body.zeroize();
     }
@@ -103,28 +106,8 @@ impl SyncManualNode {
 
 impl Drop for SyncManualNode {
     fn drop(&mut self) {
-        use NodeKind::*;
-        match &mut self.credentials {
-            Some(Vless { uuid, .. } | Vmess { uuid, .. }) => uuid.zeroize(),
-            Some(Tuic { uuid, password, .. }) => {
-                uuid.zeroize();
-                password.zeroize();
-            }
-            Some(Hysteria2 { password, obfs_password, .. }) => {
-                password.zeroize();
-                obfs_password.zeroize();
-            }
-            Some(Trojan { password, .. } | Shadowsocks { password, .. } | Anytls { password, .. }) => {
-                password.zeroize()
-            }
-            Some(Wireguard { private_key, peers, .. }) => {
-                private_key.zeroize();
-                for peer in peers {
-                    peer.pre_shared_key.zeroize();
-                }
-            }
-            None => {}
-        }
+        self.name.zeroize();
+        // NodeKind owns and wipes its credentials, including runtime clones.
     }
 }
 
@@ -296,10 +279,30 @@ pub struct SyncTombstone {
     pub deleted_by_device: String,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Local aliases are committed with settings, never trusted from a sender.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncAliases {
+    pub sources: std::collections::BTreeMap<String, String>,
+    pub manual: std::collections::BTreeMap<String, String>,
+    pub rules: std::collections::BTreeMap<String, String>,
+    pub favorites: std::collections::BTreeMap<String, String>,
+}
+
+impl SyncAliases {
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty() && self.manual.is_empty() && self.rules.is_empty() && self.favorites.is_empty()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncPayload {
     pub schema_version: u32,
+    /// A publishing constraint. Its absence in earlier v1 files means the
+    /// writer used the original default (include credentials).
+    #[serde(default)]
+    pub secrets_excluded: bool,
     pub sources: Vec<SyncSource>,
     pub manual_nodes: Vec<SyncManualNode>,
     pub favorites: Vec<NodeRef>,
@@ -314,12 +317,15 @@ pub struct SyncPayload {
     pub local_nodes: Vec<NodeRef>,
     #[serde(skip)]
     pub local_provider_groups: Vec<GroupRef>,
+    #[serde(skip)]
+    pub local_aliases: SyncAliases,
 }
 
 impl Default for SyncPayload {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            secrets_excluded: false,
             sources: vec![],
             manual_nodes: vec![],
             favorites: vec![],
@@ -330,6 +336,7 @@ impl Default for SyncPayload {
             tombstones: vec![],
             local_nodes: vec![],
             local_provider_groups: vec![],
+            local_aliases: SyncAliases::default(),
         }
     }
 }

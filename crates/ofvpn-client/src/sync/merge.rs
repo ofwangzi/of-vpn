@@ -1,6 +1,6 @@
 //! Pure, deterministic merge. Both preview and apply run this code, and only
 //! the redacted decision record (never the merged payload) is UI-facing.
-use super::{model::*, reconcile};
+use super::{model::*, publication::Redactions, reconcile, SyncResult, INVALID_PAYLOAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,6 +16,8 @@ pub enum Resolution {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SyncApplyOptions {
+    /// Required for file apply. A pure merge has no file or device to bind.
+    pub preview_id: String,
     /// Keys come from preview.conflicts. The reserved "mass_delete" key
     /// requires UseRemote when preview.mass_delete_warning is set.
     pub resolutions: BTreeMap<String, Resolution>,
@@ -41,6 +43,8 @@ pub struct SyncConflict {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SyncMergePreview {
+    pub preview_id: String,
+    pub resolutions: BTreeMap<String, Resolution>,
     pub added: Vec<SyncChange>,
     pub updated: Vec<SyncChange>,
     pub deleted: Vec<SyncChange>,
@@ -50,6 +54,18 @@ pub struct SyncMergePreview {
     pub pending_templates: PendingSyncTemplates,
     pub skipped_unsafe: Vec<SyncChange>,
     pub mass_delete_warning: bool,
+}
+
+impl SyncMergePreview {
+    pub(crate) fn update_delete_warning(&mut self) {
+        let count = self.deleted.len();
+        let prior = count + self.updated.len() + self.unchanged.len();
+        self.mass_delete_warning = count >= 20 || (count >= 5 && count * 2 >= prior);
+    }
+
+    pub fn apply_options(&self) -> SyncApplyOptions {
+        SyncApplyOptions { preview_id: self.preview_id.clone(), resolutions: self.resolutions.clone() }
+    }
 }
 
 pub struct SyncMerge {
@@ -164,8 +180,9 @@ impl Merge<'_> {
     }
 }
 
-fn favorite_id(node: &NodeRef) -> String {
-    hex::encode(Sha256::digest(serde_json::to_vec(node).expect("node reference")))
+pub(super) fn favorite_id(node: &NodeRef) -> String {
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(node).expect("node reference"));
+    hex::encode(Sha256::digest(&*bytes))
 }
 
 fn order_by<T>(values: &mut [T], preferred: &[T], id: impl Fn(&T) -> &str) {
@@ -178,8 +195,8 @@ pub fn preview_merge(
     remote: &SyncPayload,
     base: Option<&SyncPayload>,
     local_allow_http: bool,
-) -> SyncMergePreview {
-    merge(local, remote, base, local_allow_http, &SyncApplyOptions::default()).preview
+) -> SyncResult<SyncMergePreview> {
+    Ok(merge(local, remote, base, local_allow_http, &SyncApplyOptions::default())?.preview)
 }
 
 pub fn merge(
@@ -188,10 +205,35 @@ pub fn merge(
     base: Option<&SyncPayload>,
     local_allow_http: bool,
     options: &SyncApplyOptions,
-) -> SyncMerge {
-    let mut remote = remote.clone();
+) -> SyncResult<SyncMerge> {
+    let mut result = merge_records(local, remote.clone(), base, local_allow_http, options)?;
+    reconcile::missing(local, &result.payload, &mut result.preview);
+    Ok(result)
+}
+
+pub(crate) fn merge_records(
+    local: &SyncPayload,
+    mut remote: SyncPayload,
+    base: Option<&SyncPayload>,
+    local_allow_http: bool,
+    options: &SyncApplyOptions,
+) -> SyncResult<SyncMerge> {
+    for data in [Some(local), Some(&remote), base].into_iter().flatten() {
+        data.check_identities()?;
+    }
+    let inline = remote.inline_nodes();
+    let redactions = || {
+        let mut labels = Redactions::default();
+        labels.include_nodes(inline.values().flatten().map(|n| &n.kind));
+        labels.include_payload(local);
+        if let Some(base) = base {
+            labels.include_payload(base);
+        }
+        labels
+    };
+    remote.sanitize(redactions());
     let mut preview = SyncMergePreview::default();
-    let aliases = reconcile::prepare(local, &mut remote, base.is_none(), local_allow_http, &mut preview);
+    let aliases = reconcile::prepare(local, &mut remote, &inline, base.is_none(), local_allow_http, &mut preview)?;
     let deleted = |p: &SyncPayload| p.tombstones.iter().map(|t| (t.kind, t.sync_id.clone())).collect();
     let mut m = Merge {
         three_way: base.is_some(),
@@ -208,8 +250,11 @@ pub fn merge(
             *slot = t.clone();
         }
     }
-    let empty = SyncPayload::default();
-    let b = base.unwrap_or(&empty);
+    let mut ancestor = base.cloned().unwrap_or_default();
+    if base.is_some() {
+        reconcile::remap(&mut ancestor, &mut remote.local_aliases)?;
+    }
+    let b = &ancestor;
     let mut sources = m.table(
         SyncKind::Source,
         &local.sources,
@@ -221,7 +266,7 @@ pub fn merge(
     if m.three_way && local.sources == b.sources {
         order_by(&mut sources, &remote.sources, |s| &s.sync_id);
     }
-    let manual_nodes = m.table(
+    let nodes = m.table(
         SyncKind::ManualNode,
         &local.manual_nodes,
         &remote.manual_nodes,
@@ -229,6 +274,31 @@ pub fn merge(
         |n| n.sync_id.clone(),
         |n| format!("{} ({})", n.name, n.protocol),
     );
+    // A sender can rename a node and reuse its old name in the same
+    // snapshot. Keeping the local name defers the addition until the user
+    // takes the rename. Never coalesce the two identities.
+    let mut names = HashSet::new();
+    let mut manual_nodes = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if names.insert(node.name.trim().to_owned()) {
+            manual_nodes.push(node);
+            continue;
+        }
+        // A resolution that would discard an existing local identity is
+        // ambiguous. Only an addition blocked by an unresolved rename can wait.
+        let added = m.preview.added.iter().position(|c| c.kind == SyncKind::ManualNode && c.sync_id == node.sync_id);
+        let blocked = m.preview.conflicts.iter().any(|c| {
+            c.kind == SyncKind::ManualNode
+                && local.manual_nodes.iter().any(|old| old.sync_id == c.sync_id && old.name == node.name)
+        });
+        let Some(index) = added.filter(|_| blocked) else { return Err(INVALID_PAYLOAD) };
+        m.preview.added.remove(index);
+        m.preview.missing_refs.push(SyncChange {
+            kind: SyncKind::ManualNode,
+            sync_id: node.sync_id.clone(),
+            label: "Name still in use by another manual node".into(),
+        });
+    }
     let favorites =
         m.table(SyncKind::Favorite, &local.favorites, &remote.favorites, &b.favorites, favorite_id, |n| n.name.clone());
     let (l, r, old) = (&local.routing, &remote.routing, &b.routing);
@@ -248,8 +318,10 @@ pub fn merge(
         |v| v.sync_id.clone(),
         |v| format!("{:?} {} → {:?}", v.kind, v.value, v.action),
     );
-    if m.three_way && r.rules != old.rules && l.rules != r.rules {
-        let prefer_remote = l.rules == old.rules
+    let same_order =
+        |a: &SyncRouting, b: &SyncRouting| a.rules.iter().map(|r| &r.sync_id).eq(b.rules.iter().map(|r| &r.sync_id));
+    if m.three_way && !same_order(r, old) && !same_order(l, r) {
+        let prefer_remote = same_order(l, old)
             || m.conflict(
                 SyncChange { kind: SyncKind::RuleOrder, sync_id: "order".into(), label: "Rule order".into() },
                 format!("Local order ({} rules)", l.rules.len()),
@@ -258,7 +330,7 @@ pub fn merge(
         if prefer_remote {
             let prior: Vec<_> = rules.iter().map(|v| v.sync_id.clone()).collect();
             order_by(&mut rules, &r.rules, |v| &v.sync_id);
-            if l.rules == old.rules && prior.iter().ne(rules.iter().map(|v| &v.sync_id)) {
+            if same_order(l, old) && prior.iter().ne(rules.iter().map(|v| &v.sync_id)) {
                 m.preview.updated.push(SyncChange {
                     kind: SyncKind::RuleOrder,
                     sync_id: "order".into(),
@@ -298,6 +370,9 @@ pub fn merge(
         .pop()
     };
     m.preview.pending_templates = remote.pending_templates.clone();
+    let mut labels = redactions();
+    labels.include_payload(&remote);
+    labels.preview(&mut m.preview);
     // Pending offers are independent of the receiver's active policies.
     // Keep both sets of offers for a subsequent upload without offering
     // the local device its own templates for confirmation.
@@ -312,7 +387,9 @@ pub fn merge(
     }
     let mut tombstones: Vec<_> = m.tombstones.into_values().collect();
     tombstones.sort_by_key(|t| (t.kind as u8, t.sync_id.clone()));
-    let payload = SyncPayload {
+    let mut payload = SyncPayload {
+        secrets_excluded: local.secrets_excluded,
+        local_aliases: remote.local_aliases,
         sources,
         manual_nodes,
         favorites,
@@ -325,14 +402,43 @@ pub fn merge(
         local_provider_groups: local.local_provider_groups.clone(),
         schema_version: SCHEMA_VERSION,
     };
-    reconcile::missing(local, &payload, &mut m.preview);
-    let count = m.preview.deleted.len();
-    let prior = count + m.preview.updated.len() + m.preview.unchanged.len();
-    m.preview.mass_delete_warning = count >= 20 || (count >= 5 && count * 2 >= prior);
-    SyncMerge { payload, preview: m.preview }
+    for (id, choice) in &options.resolutions {
+        if !m.preview.conflicts.iter().any(|c| &c.conflict_id == id) && id != "mass_delete" {
+            return Err(INVALID_PAYLOAD);
+        }
+        m.preview.resolutions.insert(id.clone(), *choice);
+    }
+    m.preview.update_delete_warning();
+    payload.sanitize(redactions());
+    payload.check_identities()?;
+    Ok(SyncMerge { payload, preview: m.preview })
 }
 
 impl SyncPayload {
+    pub(super) fn check_identities(&self) -> SyncResult<()> {
+        let mut seen = HashSet::new();
+        if self
+            .item_keys()
+            .into_iter()
+            .chain(self.tombstones.iter().map(|t| (t.kind, t.sync_id.clone())))
+            .any(|key| !seen.insert(key))
+        {
+            return Err(INVALID_PAYLOAD);
+        }
+        for p in &self.profiles {
+            // Aliases may coalesce distinct source or rule IDs inside a
+            // profile even when neither row is present in the global table.
+            let mut sources = HashSet::new();
+            let mut rules = HashSet::new();
+            if p.sources.iter().any(|id| !sources.insert(id))
+                || p.routing.rules.iter().any(|r| !rules.insert(&r.sync_id))
+            {
+                return Err(INVALID_PAYLOAD);
+            }
+        }
+        Ok(())
+    }
+
     fn item_keys(&self) -> Vec<ItemKey> {
         let mut keys = Vec::new();
         keys.extend(self.sources.iter().map(|s| (SyncKind::Source, s.sync_id.clone())));

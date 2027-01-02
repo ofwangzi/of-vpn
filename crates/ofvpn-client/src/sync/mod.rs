@@ -2,6 +2,7 @@
 //! the device boundary. No sync operation changes the running connection.
 
 mod ids;
+pub(crate) use ids::assign_sync_ids;
 pub use ids::{ensure_sync_ids, new_sync_id};
 
 /// Deliberately contains no parser, filesystem, URL or secret-store diagnostics.
@@ -26,6 +27,7 @@ pub const RANDOM_FAILED: SyncError =
     SyncError { code: "SYNC_RANDOM_FAILED", en: "System randomness unavailable", zh: "无法获取系统随机数" };
 
 pub mod model;
+mod publication;
 pub use model::*;
 pub(crate) mod project;
 pub use project::project_payload;

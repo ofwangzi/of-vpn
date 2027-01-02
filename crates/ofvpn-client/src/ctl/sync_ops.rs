@@ -14,14 +14,15 @@ use crate::{
     },
 };
 use ofvpn_core::secrets::{keys, Secret};
+use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 const STORAGE: SyncError =
     SyncError {
@@ -29,8 +30,8 @@ const STORAGE: SyncError =
     };
 const STALE: SyncError = SyncError {
     code: "SYNC_LOCAL_CHANGED",
-    en: "Local settings changed, preview again",
-    zh: "本机设置已变化，请重新预览",
+    en: "The file, local settings or choices changed, preview again",
+    zh: "文件、本机设置或冲突选项已变化，请重新预览",
 };
 const ROLLBACK_FAILED: SyncError = SyncError {
     code: "SYNC_ROLLBACK_FAILED",
@@ -53,14 +54,84 @@ struct Snapshot {
     has_isp_password: bool,
 }
 
-fn read_file(path: &Path) -> SyncResult<SyncEnvelope> {
+/// Only the last successful preview can be applied. Keep its nonce,
+/// fingerprints and newly allocated identities in memory, never plaintext.
+#[derive(Clone)]
+pub(super) struct Approval {
+    id: String,
+    fingerprint: [u8; 32],
+    transaction: [u8; 32],
+    ids: Vec<String>,
+    resolutions: BTreeMap<String, Resolution>,
+}
+
+struct Prepared {
+    local: Snapshot,
+    candidate: Candidate,
+    preview: SyncMergePreview,
+    approval: Approval,
+    recovery: Backup,
+    masked: HashMap<String, String>,
+    changes: Vec<SecretChange>,
+}
+
+struct Fingerprint(Sha256);
+
+impl std::io::Write for Fingerprint {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fingerprint(file: [u8; 32], local: &Snapshot, recovery: &Backup) -> SyncResult<[u8; 32]> {
+    // Hash the pre-migration originals, including the exact manual body and
+    // contents of the secret store. No digest of local secrets leaves Ctl.
+    let mut hash = Fingerprint(Sha256::new());
+    hash.0.update(file);
+    serde_json::to_writer(
+        &mut hash,
+        &(&local.original, &local.parsed, &recovery.secrets, local.has_upload_key, local.has_isp_password),
+    )
+    .map_err(|_| INVALID_PAYLOAD)?;
+    Ok(hash.0.finalize().into())
+}
+
+// Include staged cache removals as well. Downloaded bodies are deliberately
+// absent from the portable projection and recovery document.
+fn transaction_digest(next: &Candidate, changes: &[SecretChange]) -> SyncResult<[u8; 32]> {
+    let mut hash = Fingerprint(Sha256::new());
+    serde_json::to_writer(&mut hash, &(&next.settings, &next.parsed)).map_err(|_| INVALID_PAYLOAD)?;
+    for change in changes {
+        let before = change.before.as_ref().map(Secret::expose);
+        let after = change.after.as_ref().map(Secret::expose);
+        serde_json::to_writer(&mut hash, &(change.big, &change.key, before, after)).map_err(|_| INVALID_PAYLOAD)?;
+    }
+    Ok(hash.0.finalize().into())
+}
+
+fn check_recovery(backup: &Backup) -> SyncResult<()> {
+    let _plain = Zeroizing::new(backup.checked_plaintext(false).map_err(|e| {
+        if e == crate::backup::PLAINTEXT_TOO_LARGE {
+            PAYLOAD_TOO_LARGE
+        } else {
+            INVALID_PAYLOAD
+        }
+    })?);
+    Ok(())
+}
+
+fn read_file(path: &Path) -> SyncResult<(SyncEnvelope, [u8; 32])> {
     let file = File::open(path).map_err(|_| STORAGE)?;
     if !file.metadata().map_err(|_| STORAGE)?.is_file() {
         return Err(STORAGE);
     }
     let mut data = Vec::new();
     file.take(MAX_ENVELOPE_BYTES as u64 + 1).read_to_end(&mut data).map_err(|_| STORAGE)?;
-    SyncEnvelope::parse(&data)
+    Ok((SyncEnvelope::parse(&data)?, Sha256::digest(&data).into()))
 }
 
 fn can_export_to(path: &Path) -> bool {
@@ -71,19 +142,20 @@ fn can_export_to(path: &Path) -> bool {
     }
 }
 
-fn read_payload(path: &Path, passphrase: &str) -> SyncResult<SyncPayload> {
-    decrypt_envelope_with_passphrase(&read_file(path)?, passphrase)
+fn read_payload(path: &Path, passphrase: &str) -> SyncResult<(SyncPayload, [u8; 32])> {
+    let (env, digest) = read_file(path)?;
+    Ok((decrypt_envelope_with_passphrase(&env, passphrase)?, digest))
 }
 
 fn manual_body(records: &[ManualRecord]) -> SyncResult<Option<Secret>> {
     if records.is_empty() {
         return Ok(None);
     }
-    let text = manual::encode_records(records);
-    if text.len() > MAX_IMPORT {
+    let text = Secret::new(manual::encode_records(records));
+    if text.expose().len() > MAX_IMPORT {
         return Err(PAYLOAD_TOO_LARGE);
     }
-    Ok(Some(Secret::new(text)))
+    Ok(Some(text))
 }
 
 impl Ctl {
@@ -94,7 +166,11 @@ impl Ctl {
 
     /// Take under data_ops, then release inner before parsing and Argon2.
     /// Publication rechecks the original snapshot under inner.
-    fn sync_snapshot(&self, options: SyncExportOptions) -> SyncResult<Snapshot> {
+    fn sync_snapshot(
+        &self,
+        options: SyncExportOptions,
+        generate: &mut dyn FnMut() -> SyncResult<String>,
+    ) -> SyncResult<Snapshot> {
         let (original, parsed, has_upload_key, has_isp_password) = {
             let g = self.lock();
             (g.settings.clone(), g.parsed.clone(), g.has_upload_key, g.isp_has_password)
@@ -113,7 +189,7 @@ impl Ctl {
             Some(v) => manual::decode_records(v.expose()).map_err(|_| STORAGE)?,
             None => vec![],
         };
-        ensure_sync_ids(&mut settings, &mut manual)?;
+        assign_sync_ids(&mut settings, &mut manual, generate)?;
         let remaining = Cell::new(MAX_PLAINTEXT_BYTES);
         let read = |source: &crate::settings::SourceMeta, big: bool, key: &str| {
             let Some(value) = self.sync_secret(big, key)? else {
@@ -124,7 +200,7 @@ impl Ctl {
                 };
             };
             remaining.set(remaining.get().checked_sub(value.expose().len()).ok_or(PAYLOAD_TOO_LARGE)?);
-            Ok(Some(value.expose().to_owned()))
+            Ok(Some(value.into_string()))
         };
         let payload = project_payload(
             &settings,
@@ -149,18 +225,22 @@ impl Ctl {
 
     /// Local-only v1 encrypted backup. This stays usable by the existing
     /// restore flow, even if the sync transport is later unavailable.
-    fn sync_recovery(&self, snapshot: &Snapshot, passphrase: &str) -> SyncResult<PathBuf> {
+    fn recovery_document(
+        &self,
+        settings: &Settings,
+        sources: &[SyncSource],
+        manual: Option<&Secret>,
+        snapshot: &Snapshot,
+    ) -> SyncResult<Backup> {
         let local_key = |key: &str, required: bool| match self.sync_secret(false, key)? {
-            Some(v) => Ok(Some(v.expose().to_owned())),
+            Some(v) => Ok(Some(v.into_string())),
             None if required => Err(STORAGE),
             None => Ok(None),
         };
-        let mut secrets = BackupSecrets {
-            upload_key: local_key(keys::UPLOAD_KEY, snapshot.has_upload_key)?,
-            isp_password: local_key(keys::ISP_PASSWORD, snapshot.has_isp_password)?,
-            ..Default::default()
-        };
-        for (s, meta) in snapshot.payload.sources.iter().zip(&snapshot.settings.sources) {
+        let mut secrets = BackupSecrets::default();
+        secrets.upload_key = local_key(keys::UPLOAD_KEY, snapshot.has_upload_key)?;
+        secrets.isp_password = local_key(keys::ISP_PASSWORD, snapshot.has_isp_password)?;
+        for (s, meta) in sources.iter().zip(&settings.sources) {
             if let Some(url) = &s.url {
                 secrets.urls.insert(meta.id.clone(), url.clone());
             }
@@ -168,16 +248,14 @@ impl Ctl {
                 secrets.bodies.insert(meta.id.clone(), body.clone());
             }
         }
-        if let Some(body) = &snapshot.manual_body {
+        if let Some(body) = manual {
             secrets.bodies.insert(MANUAL_SOURCE.into(), body.expose().to_owned());
         }
-        let mut doc = Backup::new(snapshot.original.clone(), secrets);
+        Ok(Backup::new(settings.clone(), secrets))
+    }
+
+    fn sync_recovery(&self, doc: &Backup, passphrase: &str) -> SyncResult<PathBuf> {
         let text = doc.to_encrypted_json(passphrase);
-        for v in doc.secrets.urls.values_mut().chain(doc.secrets.bodies.values_mut()) {
-            v.zeroize();
-        }
-        doc.secrets.upload_key.zeroize();
-        doc.secrets.isp_password.zeroize();
         let path = self.paths.config_dir.join("backups").join(format!("ofvpn-sync-recovery-{}.json", new_sync_id()?));
         write_atomic(&path, text.map_err(|_| STORAGE)?.as_bytes()).map_err(|_| STORAGE)?;
         Ok(path)
@@ -188,6 +266,7 @@ impl Ctl {
         snapshot: &Snapshot,
         candidate: &Candidate,
         payload: &SyncPayload,
+        manual: Option<Secret>,
     ) -> SyncResult<Vec<SecretChange>> {
         let mut changes = Vec::new();
         let mut stage = |big: bool, key: String, after: Option<Secret>| -> SyncResult<()> {
@@ -197,7 +276,9 @@ impl Ctl {
             }
             Ok(())
         };
-        for id in &candidate.invalidated {
+        let mut invalidated: Vec<_> = candidate.invalidated.iter().collect();
+        invalidated.sort_unstable();
+        for id in invalidated {
             if id == MANUAL_SOURCE {
                 continue;
             }
@@ -214,7 +295,7 @@ impl Ctl {
             if snapshot.manual_body.is_none() && self.sync_secret(true, &key_body(MANUAL_SOURCE))?.is_some() {
                 return Err(STORAGE);
             }
-            stage(true, key_body(MANUAL_SOURCE), manual_body(&candidate.manual)?)?;
+            stage(true, key_body(MANUAL_SOURCE), manual)?;
         }
         Ok(changes)
     }
@@ -278,7 +359,7 @@ impl Ctl {
             return Err(STORAGE);
         }
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let snapshot = self.sync_snapshot(options)?;
+        let snapshot = self.sync_snapshot(options, &mut new_sync_id)?;
         let state = SyncLocalState::new()?;
         let key = create_vault_key()?;
         let wrapped = wrap_vault_key(&key, passphrase, &state.vault_id, state.key_generation)?;
@@ -301,12 +382,115 @@ impl Ctl {
         Ok(())
     }
 
+    // Both operations authenticate the file, then run this read-only path
+    // under data_ops. It stages, validates and sizes the actual transaction.
+    fn prepare_sync(
+        &self,
+        remote: SyncPayload,
+        digest: [u8; 32],
+        options: &SyncApplyOptions,
+        applying: bool,
+    ) -> SyncResult<Prepared> {
+        let prior = if applying || !options.preview_id.is_empty() {
+            Some(self.lock().sync_preview.clone().filter(|p| p.id == options.preview_id).ok_or(STALE)?)
+        } else {
+            None
+        };
+        let mut ids = Vec::new();
+        let mut generate = || {
+            let id = match prior.as_ref().and_then(|p| p.ids.get(ids.len())) {
+                Some(id) => id.clone(),
+                None if applying => return Err(STALE),
+                None => new_sync_id()?,
+            };
+            ids.push(id.clone());
+            Ok(id)
+        };
+        let mut local = self.sync_snapshot(
+            SyncExportOptions { include_secrets: true, include_ui_prefs: remote.ui_prefs.is_some() },
+            &mut generate,
+        )?;
+        let recovery =
+            self.recovery_document(&local.original, &local.payload.sources, local.manual_body.as_ref(), &local)?;
+        let fingerprint = fingerprint(digest, &local, &recovery)?;
+        if prior.as_ref().is_some_and(|p| fingerprint != p.fingerprint) {
+            return Err(STALE);
+        }
+        let mut merged =
+            merge::merge_records(&local.payload, remote, None, local.settings.allow_http_subscriptions, options)?;
+        let next = materialize(
+            &local.settings,
+            &local.parsed,
+            std::mem::take(&mut local.manual),
+            &local.payload,
+            &merged,
+            &mut generate,
+        )?;
+        let mut resolutions = options.resolutions.clone();
+        // Confirmation alone doesn't change the candidate.
+        resolutions.remove("mass_delete");
+        if applying && prior.as_ref().is_none_or(|p| resolutions != p.resolutions || ids != p.ids) {
+            return Err(STALE);
+        }
+        check_exportable(&merged.payload)?;
+        let manual = manual_body(&next.manual)?;
+        let source = |meta: &crate::settings::SourceMeta| {
+            merged.payload.sources.iter().find(|s| Some(&s.sync_id) == meta.sync_id.as_ref()).ok_or(INVALID_PAYLOAD)
+        };
+        // Reproject for a future full export. The committed settings also
+        // include local templates, pending references and newly assigned IDs.
+        let projected = project_payload(
+            &next.settings,
+            &next.parsed,
+            &next.manual,
+            SyncExportOptions { include_secrets: true, include_ui_prefs: true },
+            |m| Ok(source(m)?.url.clone()),
+            |m| Ok(source(m)?.body.clone()),
+        )?;
+        check_exportable(&projected)?;
+        check_recovery(&recovery)?;
+        check_recovery(&self.recovery_document(&next.settings, &projected.sources, manual.as_ref(), &local)?)?;
+        next.describe_changes(&local.settings, &merged.payload, &projected, &mut merged.preview);
+        merged.preview.update_delete_warning();
+        let changes = self.sync_changes(&local, &next, &merged.payload, manual)?;
+        let transaction = transaction_digest(&next, &changes)?;
+        if applying && prior.as_ref().is_none_or(|p| transaction != p.transaction) {
+            return Err(STALE);
+        }
+        let masked = next
+            .settings
+            .sources
+            .iter()
+            .zip(&merged.payload.sources)
+            .filter_map(|(m, s)| Some((m.id.clone(), mask_url(s.url.as_deref()?))))
+            .collect();
+        let id = if applying { options.preview_id.clone() } else { new_sync_id()? };
+        merged.preview.preview_id.clone_from(&id);
+        let approval = Approval { id, fingerprint, transaction, ids, resolutions };
+        Ok(Prepared { local, candidate: next, preview: merged.preview, approval, recovery, masked, changes })
+    }
+
     pub fn preview_sync_file(&self, path: impl AsRef<Path>, passphrase: &str) -> SyncResult<SyncMergePreview> {
-        let remote = read_payload(path.as_ref(), passphrase)?;
+        self.preview_sync_file_with_options(path, passphrase, SyncApplyOptions::default())
+    }
+
+    /// Re-preview after selecting conflict resolutions. Pass the returned
+    /// preview's apply_options() to apply exactly this validated candidate.
+    pub fn preview_sync_file_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        passphrase: &str,
+        options: SyncApplyOptions,
+    ) -> SyncResult<SyncMergePreview> {
+        let (remote, digest) = read_payload(path.as_ref(), passphrase)?;
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let local = self
-            .sync_snapshot(SyncExportOptions { include_secrets: true, include_ui_prefs: remote.ui_prefs.is_some() })?;
-        Ok(preview_merge(&local.payload, &remote, None, local.settings.allow_http_subscriptions))
+        let plan = self.prepare_sync(remote, digest, &options, false)?;
+        let mut g = self.lock();
+        if g.settings != plan.local.original || g.parsed != plan.local.parsed {
+            return Err(STALE);
+        }
+        g.sync_preview = Some(plan.approval);
+        Ok(plan.preview)
     }
 
     pub fn apply_sync_file(
@@ -315,36 +499,36 @@ impl Ctl {
         passphrase: &str,
         options: SyncApplyOptions,
     ) -> SyncResult<SyncApplyReport> {
-        let remote = read_payload(path.as_ref(), passphrase)?;
+        let (remote, digest) = read_payload(path.as_ref(), passphrase)?;
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let local = self
-            .sync_snapshot(SyncExportOptions { include_secrets: true, include_ui_prefs: remote.ui_prefs.is_some() })?;
-        let merged = merge(&local.payload, &remote, None, local.settings.allow_http_subscriptions, &options);
-        if merged.preview.mass_delete_warning && options.resolutions.get("mass_delete") != Some(&Resolution::UseRemote)
-        {
+        let Prepared { local, candidate: next, preview, recovery, masked, changes, .. } =
+            self.prepare_sync(remote, digest, &options, true)?;
+        if preview.mass_delete_warning && options.resolutions.get("mass_delete") != Some(&Resolution::UseRemote) {
             return Err(CONFIRM_DELETE);
         }
-        let next = materialize(&local.settings, &local.parsed, &local.payload, &merged)?;
-        let changes = self.sync_changes(&local, &next, &merged.payload)?;
-        let masked: HashMap<_, _> = next
-            .settings
-            .sources
-            .iter()
-            .zip(&merged.payload.sources)
-            .filter_map(|(m, s)| Some((m.id.clone(), mask_url(s.url.as_deref()?))))
-            .collect();
-        let recovery_path = self.sync_recovery(&local, passphrase)?;
+        let recovery_path = self.sync_recovery(&recovery, passphrase)?;
         let mut g = self.lock();
         self.persist_sync(&g, &local, &next.settings, &changes, None)?;
-        let routing_changed_while_connected = g.conn == "on"
-            && (next.settings.sources != local.settings.sources
-                || next.settings.routing != local.settings.routing
-                || next.parsed != local.parsed);
+        let sources_changed = next.settings.sources != local.settings.sources || next.parsed != local.parsed;
+        let routing_changed = sources_changed || next.settings.routing != local.settings.routing;
+        let routing_changed_while_connected = g.conn == "on" && routing_changed;
         g.settings = next.settings;
         g.parsed = next.parsed;
         g.masked = masked;
-        // In particular, do not call after_sources_changed or apply_profile:
-        // the running tunnel and its protection state belong to this device.
-        Ok(SyncApplyReport { preview: merged.preview, recovery_path, routing_changed_while_connected })
+        g.sync_preview = None;
+        if routing_changed {
+            g.sources_rev += 1;
+            g.group_pending.clear();
+            g.group_fails.clear();
+            g.group_dead.clear();
+            g.group_available.clear();
+            g.group_current.clear();
+            if sources_changed {
+                g.delays.clear();
+                g.node_delays.clear();
+            }
+        }
+        // The running tunnel and its protection state belong to this device.
+        Ok(SyncApplyReport { preview, recovery_path, routing_changed_while_connected })
     }
 }

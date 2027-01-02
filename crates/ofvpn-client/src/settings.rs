@@ -32,6 +32,17 @@ pub struct IspSettings {
     pub username: String,
 }
 
+impl IspSettings {
+    pub(crate) fn eligible_entry_source(&self, source: &SourceMeta) -> bool {
+        source.enabled
+            && match self.scope.as_str() {
+                "sources" => self.entry_sources.contains(&source.id),
+                "all" => true,
+                _ => source.is_own(),
+            }
+    }
+}
+
 impl Default for IspSettings {
     fn default() -> Self {
         IspSettings {
@@ -272,6 +283,8 @@ fn valid_hhmm(s: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "crate::sync::SyncAliases::is_empty")]
+    pub sync_aliases: crate::sync::SyncAliases,
     /// Inert until separately reviewed and confirmed on this device.
     #[serde(default, skip_serializing_if = "crate::sync::PendingSyncTemplates::is_empty")]
     pub pending_sync_templates: crate::sync::PendingSyncTemplates,
@@ -458,6 +471,7 @@ impl Default for Settings {
         Settings {
             hy2_bandwidth: BTreeMap::new(),
             pending_sync_templates: Default::default(),
+            sync_aliases: Default::default(),
             pending_sync_refs: Default::default(),
             theme: "system".into(),
             theme_schedule: ThemeSchedule::default(),

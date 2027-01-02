@@ -49,7 +49,28 @@ pub fn decode_records(body: &str) -> Result<Vec<ManualRecord>, String> {
 }
 
 pub fn encode_records(records: &[ManualRecord]) -> String {
-    format!("{MANUAL_PREFIX}{}", serde_json::to_string(records).expect("serializable manual records"))
+    encode_entries(records)
+}
+
+// Size the single, prefixed allocation before writing any credential bytes.
+// Growing a Vec during serialization can leave un-wiped copies behind.
+fn encode_entries<T: serde::Serialize>(entries: &[T]) -> String {
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(MANUAL_PREFIX.len());
+    serde_json::to_writer(&mut size, entries).expect("serializable manual records");
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(size.0));
+    bytes.extend_from_slice(MANUAL_PREFIX.as_bytes());
+    serde_json::to_writer(&mut *bytes, entries).expect("serializable manual records");
+    String::from_utf8(std::mem::take(&mut bytes)).expect("JSON is UTF-8")
 }
 
 pub fn decode_manual(body: &str) -> Result<Vec<Node>, String> {
@@ -57,7 +78,7 @@ pub fn decode_manual(body: &str) -> Result<Vec<Node>, String> {
 }
 
 pub fn encode_manual(nodes: &[Node]) -> String {
-    format!("{MANUAL_PREFIX}{}", serde_json::to_string(nodes).expect("serializable node fields"))
+    encode_entries(nodes)
 }
 
 pub fn manual_report(body: &str) -> Result<ParseReport, String> {
@@ -329,6 +350,7 @@ pub fn validate_node(n: &Node) -> Result<(), String> {
         NodeKind::Wireguard { private_key, local_address, mtu, peers } => {
             use ofvpn_core::wireguard as wg;
             wg::normalize_key(private_key, "private key")
+                .map(zeroize::Zeroizing::new)
                 .map_err(|_| bad("WireGuard 私钥无效（需为 32 字节 Base64）"))?;
             if local_address.is_empty() || local_address.len() > 8 {
                 return Err(bad("WireGuard 本地地址需为 1–8 个"));
@@ -351,6 +373,7 @@ pub fn validate_node(n: &Node) -> Result<(), String> {
                     .map_err(|_| bad("WireGuard 对端公钥无效（需为 32 字节 Base64）"))?;
                 if let Some(k) = pr.pre_shared_key.as_deref().filter(|k| !k.trim().is_empty()) {
                     wg::normalize_key(k, "pre-shared key")
+                        .map(zeroize::Zeroizing::new)
                         .map_err(|_| bad("WireGuard 预共享密钥无效（需为 32 字节 Base64）"))?;
                 }
                 if pr.allowed_ips.len() > 64 {
@@ -377,21 +400,27 @@ pub fn normalize_node(mut n: Node) -> Result<Node, String> {
     };
     n.server = clean_server(&n.server);
     n.source = MANUAL_SOURCE.into();
-    n.kind = match n.kind {
-        NodeKind::Shadowsocks { method, password } => {
-            NodeKind::Shadowsocks { method: method.trim().to_ascii_lowercase(), password }
+    use std::mem::{replace, take};
+    use zeroize::Zeroize;
+    let trim_id = |value: &mut String| {
+        if value.len() != value.trim().len() {
+            let trimmed = value.trim().to_string();
+            replace(value, trimmed).zeroize();
         }
-        NodeKind::Vmess { uuid, alter_id, cipher, tls, transport } => NodeKind::Vmess {
-            uuid: uuid.trim().to_string(),
-            alter_id,
-            cipher: cipher.trim().to_ascii_lowercase(),
-            tls: tls.map(clean_tls),
-            transport: clean_transport(transport),
-        },
-        NodeKind::Vless { uuid, flow, security, transport } => NodeKind::Vless {
-            uuid: uuid.trim().to_string(),
-            flow: clean_opt(flow),
-            security: match security {
+    };
+    let transport = |t: &mut Transport| *t = clean_transport(replace(t, Transport::Tcp));
+    match &mut n.kind {
+        NodeKind::Shadowsocks { method, .. } => *method = method.trim().to_ascii_lowercase(),
+        NodeKind::Vmess { uuid, cipher, tls, transport: t, .. } => {
+            trim_id(uuid);
+            *cipher = cipher.trim().to_ascii_lowercase();
+            *tls = tls.take().map(clean_tls);
+            transport(t);
+        }
+        NodeKind::Vless { uuid, flow, security, transport: t } => {
+            trim_id(uuid);
+            *flow = clean_opt(flow.take());
+            *security = match replace(security, VlessSecurity::None) {
                 VlessSecurity::None => VlessSecurity::None,
                 VlessSecurity::Tls { sni, fingerprint, alpn, insecure } => {
                     let t = clean_tls(Tls { sni, fingerprint, alpn, insecure });
@@ -401,99 +430,82 @@ pub fn normalize_node(mut n: Node) -> Result<Node, String> {
                     sni: sni.trim().to_string(),
                     public_key: public_key.trim().to_string(),
                     short_id: short_id.trim().to_string(),
-                    fingerprint: {
-                        let fp = fingerprint.trim();
-                        if fp.is_empty() {
-                            "chrome".into()
-                        } else {
-                            fp.to_string()
-                        }
-                    },
+                    fingerprint: clean_opt(Some(fingerprint)).unwrap_or_else(|| "chrome".into()),
                 },
-            },
-            transport: clean_transport(transport),
-        },
-        NodeKind::Trojan { password, tls, transport } => {
-            NodeKind::Trojan { password, tls: clean_tls(tls), transport: clean_transport(transport) }
+            };
+            transport(t);
+        }
+        NodeKind::Trojan { tls, transport: t, .. } => {
+            *tls = clean_tls(take(tls));
+            transport(t);
         }
         NodeKind::Hysteria2 {
-            password,
             sni,
             certificate_sha256,
             public_key_sha256,
             obfs_password,
-            insecure,
-            default_up_mbps,
-            default_down_mbps,
             server_ports,
             hop_interval,
-        } => NodeKind::Hysteria2 {
-            password,
-            sni: clean_opt(sni),
-            certificate_sha256: clean_opt(certificate_sha256),
-            public_key_sha256: clean_opt(public_key_sha256),
-            obfs_password: obfs_password.filter(|p| !p.is_empty()),
-            insecure,
-            default_up_mbps,
-            default_down_mbps,
-            server_ports: server_ports.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
-            hop_interval: clean_opt(hop_interval),
-        },
-        NodeKind::Tuic { uuid, password, congestion_control, udp_relay_mode, tls } => NodeKind::Tuic {
-            uuid: uuid.trim().to_string(),
-            password,
-            congestion_control: clean_opt(congestion_control).map(|v| v.to_ascii_lowercase()),
-            udp_relay_mode: clean_opt(udp_relay_mode).map(|v| v.to_ascii_lowercase()),
-            tls: clean_tls(tls),
-        },
-        NodeKind::Anytls { password, tls, idle_session_check_interval, idle_session_timeout, min_idle_session } => {
-            NodeKind::Anytls {
-                password,
-                tls: clean_tls(tls),
-                idle_session_check_interval: clean_opt(idle_session_check_interval),
-                idle_session_timeout: clean_opt(idle_session_timeout),
-                min_idle_session,
+            ..
+        } => {
+            *sni = clean_opt(sni.take());
+            *certificate_sha256 = clean_opt(certificate_sha256.take());
+            *public_key_sha256 = clean_opt(public_key_sha256.take());
+            if obfs_password.as_ref().is_some_and(String::is_empty) {
+                obfs_password.zeroize();
             }
+            *server_ports = server_ports.iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+            *hop_interval = clean_opt(hop_interval.take());
         }
-        NodeKind::Wireguard { private_key, local_address, mtu, peers } => {
+        NodeKind::Tuic { uuid, congestion_control, udp_relay_mode, tls, .. } => {
+            trim_id(uuid);
+            *congestion_control = clean_opt(congestion_control.take()).map(|v| v.to_ascii_lowercase());
+            *udp_relay_mode = clean_opt(udp_relay_mode.take()).map(|v| v.to_ascii_lowercase());
+            *tls = clean_tls(take(tls));
+        }
+        NodeKind::Anytls { tls, idle_session_check_interval, idle_session_timeout, .. } => {
+            *tls = clean_tls(take(tls));
+            *idle_session_check_interval = clean_opt(idle_session_check_interval.take());
+            *idle_session_timeout = clean_opt(idle_session_timeout.take());
+        }
+        NodeKind::Wireguard { private_key, local_address, peers, .. } => {
             use ofvpn_core::wireguard as wg;
-            let key = |k: &str, what: &str| wg::normalize_key(k, what).unwrap_or_else(|_| k.trim().to_string());
-            let mut peers: Vec<_> = peers
-                .into_iter()
-                .map(|mut pr| {
-                    pr.server = clean_server(&pr.server);
-                    pr.public_key = key(&pr.public_key, "public key");
-                    pr.pre_shared_key =
-                        pr.pre_shared_key.filter(|k| !k.trim().is_empty()).map(|k| key(&k, "pre-shared key"));
-                    pr.persistent_keepalive = pr.persistent_keepalive.filter(|&k| k != 0);
-                    // A malformed list must not collapse to the empty (default route) sentinel.
-                    pr.allowed_ips = pr
-                        .allowed_ips
-                        .iter()
-                        .map(|a| wg::normalize_cidr(a).unwrap_or_else(|_| a.trim().to_string()))
-                        .collect();
-                    pr
-                })
-                .collect();
-            // The node address shown in the UI is the first peer.
+            let key = |k: &mut String, what: &str| {
+                let normalized = wg::normalize_key(k, what).unwrap_or_else(|_| k.trim().to_string());
+                replace(k, normalized).zeroize();
+            };
+            key(private_key, "private key");
+            for pr in peers.iter_mut() {
+                pr.server = clean_server(&pr.server);
+                key(&mut pr.public_key, "public key");
+                if let Some(k) = &mut pr.pre_shared_key {
+                    if k.trim().is_empty() {
+                        pr.pre_shared_key.zeroize();
+                    } else {
+                        key(k, "pre-shared key");
+                    }
+                }
+                pr.persistent_keepalive = pr.persistent_keepalive.filter(|&k| k != 0);
+                // A malformed list must not collapse to the empty (default route) sentinel.
+                pr.allowed_ips = pr
+                    .allowed_ips
+                    .iter()
+                    .map(|a| wg::normalize_cidr(a).unwrap_or_else(|_| a.trim().to_string()))
+                    .collect();
+            }
             if let Some(first) = peers.first_mut() {
-                first.server = n.server.clone();
+                first.server.clone_from(&n.server);
                 first.port = n.port;
             }
-            NodeKind::Wireguard {
-                private_key: key(&private_key, "private key"),
-                local_address: local_address
-                    .iter()
-                    .flat_map(|a| {
-                        a.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).collect::<Vec<_>>()
-                    })
-                    .map(|a| wg::normalize_address(&a).unwrap_or(a))
-                    .collect(),
-                mtu,
-                peers,
-            }
+            *local_address = local_address
+                .iter()
+                .flat_map(|a| a.split(','))
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(|a| wg::normalize_address(a).unwrap_or_else(|_| a.to_string()))
+                .collect();
         }
-    };
+    }
     validate_node(&n)?;
     Ok(n)
 }
@@ -563,7 +575,7 @@ mod tests {
         let NodeKind::Wireguard { peers, .. } = &mut n.kind else { unreachable!() };
         peers[0].persistent_keepalive = Some(0);
         let n = normalize_node(n).unwrap();
-        let NodeKind::Wireguard { peers, .. } = n.kind else { unreachable!() };
+        let NodeKind::Wireguard { peers, .. } = &n.kind else { unreachable!() };
         assert_eq!(peers[0].server, "2001:db8::2");
         assert_eq!(peers[0].persistent_keepalive, None);
     }

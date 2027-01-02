@@ -25,6 +25,7 @@ fn sync_payload(path: &Path) -> SyncPayload {
 
 fn all_remote(preview: &SyncMergePreview) -> SyncApplyOptions {
     SyncApplyOptions {
+        preview_id: preview.preview_id.clone(),
         resolutions: preview.conflicts.iter().map(|c| (c.conflict_id.clone(), Resolution::UseRemote)).collect(),
     }
 }
@@ -106,7 +107,7 @@ fn encrypted_transfer_quarantines_http_and_only_stages_protection_templates() {
     assert_eq!(before, to.lock().settings);
     assert_eq!(disk, std::fs::read(&file).unwrap());
     assert!(!dir.join("to/cfg/backups").exists());
-    let report = to.apply_sync_file(&path, PASS, Default::default()).unwrap();
+    let report = to.apply_sync_file(&path, PASS, preview.apply_options()).unwrap();
     assert!(report.routing_changed_while_connected);
     assert_eq!(report.preview, preview);
     let recovery = std::fs::read_to_string(&report.recovery_path).unwrap();
@@ -207,7 +208,8 @@ fn failed_secret_flush_settings_replace_and_recovery_leave_everything_unchanged(
         assert_eq!(g.parsed["manual"].len(), 1);
         assert_eq!(g.parsed["manual"][0].name, "first");
     };
-    let apply = || to.apply_sync_file(&path, PASS, SyncApplyOptions::default());
+    let preview = to.preview_sync_file(&path, PASS).unwrap();
+    let apply = || to.apply_sync_file(&path, PASS, preview.apply_options());
     assert_eq!(to.apply_sync_file(&path, "test-wrong-passphrase", Default::default()).unwrap_err(), WRONG_PASSPHRASE);
     let backups = dir.join("to/cfg/backups");
     assert!(!backups.exists());
@@ -260,7 +262,8 @@ fn missing_strict_pin_and_group_stay_pending_and_compile_as_reject() {
     to.lock().settings.allow_http_subscriptions = true;
     // Same tag and endpoint in a different source must not satisfy the pin.
     to.add_manual_node(None, Some(manual_fixture("Work"))).unwrap();
-    let report = to.apply_sync_file(&path, PASS, Default::default()).unwrap();
+    let preview = to.preview_sync_file(&path, PASS).unwrap();
+    let report = to.apply_sync_file(&path, PASS, preview.apply_options()).unwrap();
     assert!(!report.routing_changed_while_connected);
     assert!(report.preview.skipped_unsafe.is_empty());
     assert!(report.preview.missing_refs.iter().any(|r| r.kind == SyncKind::Group));
@@ -323,7 +326,8 @@ fn remote_choices_preserve_existing_cache_and_import_inline_nodes_idempotently()
     let preview = to.preview_sync_file(&path, PASS).unwrap();
     assert!(preview.conflicts.iter().any(|c| c.kind == SyncKind::Source));
     assert!(preview.conflicts.iter().any(|c| c.kind == SyncKind::UiPrefs));
-    let report = to.apply_sync_file(&path, PASS, all_remote(&preview)).unwrap();
+    let chosen = to.preview_sync_file_with_options(&path, PASS, all_remote(&preview)).unwrap();
+    let report = to.apply_sync_file(&path, PASS, chosen.apply_options()).unwrap();
     assert!(!report.routing_changed_while_connected);
     let after = to.lock().settings.clone();
     assert_eq!(after.theme, "light");
@@ -335,7 +339,8 @@ fn remote_choices_preserve_existing_cache_and_import_inline_nodes_idempotently()
     assert_eq!(to.secrets.big.get(&key_body(&pasted.id)).unwrap().unwrap().expose(), inline);
     assert_eq!(after.favorite_nodes, ["Tokyo"]);
     assert_eq!(to.lock().parsed[&pasted.id][0].name, "Tokyo");
-    let repeated = to.apply_sync_file(&path, PASS, Default::default()).unwrap();
+    let again = to.preview_sync_file(&path, PASS).unwrap();
+    let repeated = to.apply_sync_file(&path, PASS, again.apply_options()).unwrap();
     assert!(repeated.preview.added.is_empty() && repeated.preview.conflicts.is_empty());
     assert_eq!(after, to.lock().settings);
 }
@@ -370,9 +375,9 @@ fn mass_delete_requires_explicit_choice_and_restorable_local_copy() {
     let p = ctl.preview_sync_file(&path, PASS).unwrap();
     assert_eq!(p.deleted.len(), 5);
     assert!(p.mass_delete_warning);
-    assert_eq!(ctl.apply_sync_file(&path, PASS, Default::default()).unwrap_err().code, "SYNC_CONFIRM_MASS_DELETE");
+    assert_eq!(ctl.apply_sync_file(&path, PASS, p.apply_options()).unwrap_err().code, "SYNC_CONFIRM_MASS_DELETE");
     assert_eq!(ctl.lock().settings.sources.len(), 5);
-    let mut options = SyncApplyOptions::default();
+    let mut options = p.apply_options();
     options.resolutions.insert("mass_delete".into(), Resolution::UseRemote);
     let result = ctl.apply_sync_file(&path, PASS, options).unwrap();
     assert!(ctl.lock().settings.sources.is_empty());
@@ -403,3 +408,5 @@ fn sync_rejects_plaintext_old_backup_oversized_files_and_overwrite_of_settings()
     assert_eq!(ctl.preview_sync_file(&path, PASS).unwrap_err(), PAYLOAD_TOO_LARGE);
     assert_eq!(before, std::fs::read(&settings).unwrap());
 }
+
+mod regressions;

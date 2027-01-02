@@ -13,11 +13,71 @@ use std::collections::HashSet;
 
 fn unique<'a>(ids: impl Iterator<Item = &'a String>) -> bool {
     let mut seen = HashSet::new();
-    ids.into_iter().all(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) && seen.insert(id))
+    ids.into_iter().all(|id| valid_id(id) && seen.insert(id))
+}
+
+fn valid_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn protocol(value: &str) -> bool {
+    matches!(value, "vless" | "vmess" | "hysteria2" | "trojan" | "tuic" | "anytls" | "shadowsocks" | "wireguard")
 }
 
 fn text(value: &str, limit: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= limit && !value.chars().any(char::is_control)
+}
+
+impl NodeRef {
+    fn valid(&self) -> bool {
+        if !text(&self.name, rules::MAX_MEMBER_TAG) {
+            return false;
+        }
+        if self.source_sync_id.is_empty() {
+            return self.protocol.is_empty() && self.host.is_empty() && self.port == 0 && self.manual_sync_id.is_none();
+        }
+        valid_id(&self.source_sync_id)
+            && self.manual_sync_id.as_deref().is_none_or(valid_id)
+            && protocol(&self.protocol)
+            && text(&self.host, 253)
+            && !super::publication::looks_sensitive(&self.host)
+            && self.port != 0
+    }
+}
+
+impl EgressIntent {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Node(n) => n.valid(),
+            Self::IspExit => true,
+        }
+    }
+}
+
+impl GroupRef {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Custom(id) => id.is_empty() || valid_id(id),
+            Self::Subscription { source_sync_id, name_hash } => {
+                valid_id(source_sync_id) && name_hash.len() == 16 && name_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+        }
+    }
+}
+
+impl SyncRule {
+    pub(super) fn to_rule(&self, id: String, group: Option<String>) -> rules::UserRule {
+        rules::UserRule {
+            sync_id: Some(self.sync_id.clone()),
+            id,
+            kind: self.kind,
+            value: self.value.clone(),
+            enabled: self.enabled,
+            note: self.note.clone(),
+            group,
+            action: self.action,
+        }
+    }
 }
 
 impl UiPrefs {
@@ -41,13 +101,17 @@ impl SyncRouting {
                 text(&g.name, rules::MAX_GROUP_NAME)
                     && !g.members.is_empty()
                     && g.members.len() <= rules::MAX_GROUP_MEMBERS
+                    && g.members.iter().chain(&g.manual_member).all(NodeRef::valid)
                     && !(g.kind == GroupKind::Auto && g.manual_member.is_some())
             })
-            && self.rules.iter().all(|r| r.group.is_none() || r.action == RuleAction::Proxy)
+            && self.rules.iter().all(|r| {
+                r.group.as_ref().is_none_or(|g| r.action == RuleAction::Proxy && g.valid())
+                    && rules::normalize(&r.to_rule(r.sync_id.clone(), None)).is_ok()
+            })
             && self.rule_sets.iter().all(|r| {
                 rules::curated_def(&r.id).is_some()
                     && sets.insert(&r.id)
-                    && (r.group.is_none() || r.action == RuleAction::Proxy)
+                    && r.group.as_ref().is_none_or(|g| r.action == RuleAction::Proxy && g.valid())
             })
     }
 }
@@ -63,6 +127,7 @@ impl SyncPayload {
             || self.profiles.len() > MAX_PROFILES
             || self.favorites.len() > MAX_FAVORITE_NODES
             || self.manual_nodes.len() > MAX_MANUAL
+            || self.favorites.iter().any(|n| !n.valid())
             || containers > 1
             || (!self.manual_nodes.is_empty() && containers == 0)
             || !unique(self.sources.iter().map(|s| &s.sync_id))
@@ -73,6 +138,7 @@ impl SyncPayload {
                 !matches!(s.kind.as_str(), "self" | "third")
                     || !matches!(s.format.as_str(), "links" | "clash" | "ofvpn")
                     || !matches!(s.origin.as_str(), "inline" | "url" | "manual")
+                    || (s.origin == "manual" && s.kind != "third")
                     || (s.url.is_some() && s.origin != "url")
                     || (s.body.is_some() && s.origin != "inline")
                     || s.name.chars().count() > 256
@@ -81,13 +147,20 @@ impl SyncPayload {
             || self.manual_nodes.iter().any(|n| {
                 !manual_names.insert(n.name.trim())
                     || !text(&n.name, 64)
+                    || !protocol(&n.protocol)
+                    || !text(&n.host, 253)
+                    || super::publication::looks_sensitive(&n.host)
+                    || n.port == 0
                     || matches!(n.name.trim(), "." | "..")
                     || ofvpn_core::singbox::is_reserved_node_tag(n.name.trim())
             })
-            || self
-                .profiles
-                .iter()
-                .any(|p| !text(&p.name, MAX_PROFILE_NAME) || p.sources.len() > 200 || !p.routing.valid())
+            || self.profiles.iter().any(|p| {
+                !text(&p.name, MAX_PROFILE_NAME)
+                    || p.sources.len() > 200
+                    || !unique(p.sources.iter())
+                    || p.selected.as_ref().is_some_and(|n| !n.valid())
+                    || !p.routing.valid()
+            })
             || !self.routing.valid()
             || self.ui_prefs.as_ref().is_some_and(|p| !p.valid())
             || self.pending_templates.isolation.len() > 200
@@ -95,17 +168,16 @@ impl SyncPayload {
                 .pending_templates
                 .isolation
                 .iter()
-                .any(|c| c.preset.as_ref().is_some_and(|s| !cage::PRESETS.contains(&s.as_str())))
-            || self
-                .pending_templates
-                .ai_guard
-                .as_ref()
-                .is_some_and(|t| t.protected_services.len() > ofvpn_core::aiguard::AiServiceId::all().len())
+                .any(|c| !c.egress.valid() || c.preset.as_ref().is_some_and(|s| !cage::PRESETS.contains(&s.as_str())))
+            || self.pending_templates.ai_guard.as_ref().is_some_and(|t| {
+                t.egress.as_ref().is_some_and(|e| !e.valid())
+                    || t.protected_services.len() > ofvpn_core::aiguard::AiServiceId::all().len()
+            })
             || self.tombstones.iter().any(|t| !text(&t.sync_id, 128) || !text(&t.deleted_by_device, 128))
         {
             return Err(INVALID_PAYLOAD);
         }
-        Ok(())
+        self.check_identities()
     }
 }
 

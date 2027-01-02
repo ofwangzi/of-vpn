@@ -359,6 +359,24 @@ impl std::io::Write for Plaintext {
     }
 }
 
+fn serialize_payload(payload: &SyncPayload) -> SyncResult<Plaintext> {
+    let mut plain = Plaintext(Zeroizing::new(Vec::with_capacity(MAX_PLAINTEXT_BYTES + TAG_LEN)));
+    serde_json::to_writer(&mut plain, payload).map_err(|e| {
+        if e.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+            PAYLOAD_TOO_LARGE
+        } else {
+            super::INVALID_PAYLOAD
+        }
+    })?;
+    payload.validate()?;
+    Ok(plain)
+}
+
+/// Use the exact same serializer, byte budget and validation as encryption.
+pub(crate) fn check_exportable(payload: &SyncPayload) -> SyncResult<()> {
+    serialize_payload(payload).map(drop)
+}
+
 pub fn encrypt_envelope(
     payload: &SyncPayload,
     key: &VaultKey,
@@ -382,15 +400,7 @@ pub fn encrypt_envelope(
         nonce: B64.encode(nonce),
         ciphertext: String::new(),
     };
-    let mut plain = Plaintext(Zeroizing::new(Vec::with_capacity(MAX_PLAINTEXT_BYTES + TAG_LEN)));
-    serde_json::to_writer(&mut plain, payload).map_err(|e| {
-        if e.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
-            PAYLOAD_TOO_LARGE
-        } else {
-            super::INVALID_PAYLOAD
-        }
-    })?;
-    payload.validate()?;
+    let mut plain = serialize_payload(payload)?;
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
     cipher
         .encrypt_in_place(XNonce::from_slice(&nonce), &env.payload_aad(&nonce), &mut *plain.0)

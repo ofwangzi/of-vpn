@@ -10,9 +10,10 @@ use crate::{
 };
 use ofvpn_core::{
     cage::CageEgress,
+    cfip,
     node::Node,
-    rules::{self, CuratedRuleSet, PolicyGroup, Routing, RuleAction, RuleKind, UserRule},
-    subscription::parse_any,
+    rules::{self, CuratedRuleSet, PolicyGroup, Routing, RuleAction, RuleKind},
+    subscription::{parse_any, ParseReport},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -33,30 +34,106 @@ fn protected_tags(settings: &Settings) -> HashSet<&String> {
             tags.insert(tag);
         }
     }
-    for group in settings.routing.groups.iter().filter(|g| g.fail_closed) {
-        tags.extend(&group.manual_member);
+    for table in std::iter::once(&settings.routing).chain(settings.profiles.iter().map(|p| &p.routing)) {
+        for group in table.groups.iter().filter(|g| g.fail_closed || Some(&g.id) == settings.isp.entry_group.as_ref()) {
+            tags.extend(&group.manual_member);
+            if group.manual_member.is_none() || Some(&group.id) == settings.isp.entry_group.as_ref() {
+                tags.extend(&group.members);
+            }
+        }
     }
     tags
 }
 
-fn check_protection(before: &Settings, parsed: &Parsed, next: &Candidate) -> SyncResult<()> {
-    fn pinned<'a>(parsed: &'a Parsed, tag: &str) -> Option<(&'a String, &'a Node)> {
-        parsed.iter().find_map(|(id, nodes)| nodes.iter().find(|n| n.name == tag).map(|n| (id, n)))
+#[derive(PartialEq)]
+struct ProtectedEndpoint {
+    source: String,
+    node: Node,
+    // A CF copy can override the server and inherit explicit host/SNI.
+    // Preserve the underlying endpoint even if its expanded form is identical.
+    original: Option<Node>,
+}
+
+fn protected_endpoints(
+    settings: &Settings,
+    parsed: &Parsed,
+    tags: &HashSet<&String>,
+    profile: Option<&Profile>,
+) -> HashMap<String, ProtectedEndpoint> {
+    let (nodes, sources) = crate::ctl::Ctl::nodes_with_sources(settings, parsed, profile.map(|p| p.sources.as_slice()));
+    let selection = settings.cf_selection();
+    let ips: Vec<_> = settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
+    let mut result = HashMap::new();
+    for (node, copy) in cfip::iter_expanded(&nodes, &selection, &ips) {
+        if !tags.contains(&node.name) {
+            continue;
+        }
+        let base = copy.map_or(node.name.as_str(), |(_, base)| base);
+        let source = sources[base].clone();
+        let original = copy.and_then(|(_, name)| nodes.iter().find(|n| n.name == name).cloned());
+        result.insert(node.name.clone(), ProtectedEndpoint { source, node: node.into_owned(), original });
     }
-    for tag in protected_tags(before) {
-        let old = pinned(parsed, tag);
-        if old != pinned(&next.parsed, tag)
-            || old.is_some_and(|(id, _)| {
-                before.source(id).is_some_and(|s| s.enabled) && !next.settings.source(id).is_some_and(|s| s.enabled)
-            })
+    result
+}
+
+// A disabled source can still hold the only copy of a local pin. Its
+// credentials must remain intact even before it is enabled again.
+fn dormant<'a>(
+    settings: &Settings,
+    parsed: &'a Parsed,
+    tags: &HashSet<&String>,
+) -> BTreeMap<(&'a str, &'a str), &'a Node> {
+    parsed
+        .iter()
+        .filter(|(id, _)| settings.source(id).is_some_and(|s| !s.enabled))
+        .flat_map(|(id, nodes)| {
+            nodes.iter().filter(|n| tags.contains(&n.name)).map(|n| ((id.as_str(), n.name.as_str()), n))
+        })
+        .collect()
+}
+
+fn check_protection(before: &Settings, parsed: &Parsed, next: &Candidate) -> SyncResult<()> {
+    let after = &next.settings;
+    let tags = protected_tags(before);
+    if !tags.is_empty()
+        && (protected_endpoints(before, parsed, &tags, None) != protected_endpoints(after, &next.parsed, &tags, None)
+            || dormant(before, parsed, &tags) != dormant(after, &next.parsed, &tags))
+    {
+        return Err(PROTECTED_REFERENCE);
+    }
+    protect_strict_routes(&before.routing, &after.routing)?;
+    for p in &before.profiles {
+        if !p.routing.groups.iter().any(|g| g.fail_closed) {
+            continue;
+        }
+        let profile = after.profile(&p.id).ok_or(PROTECTED_REFERENCE)?;
+        protect_strict_routes(&p.routing, &profile.routing)?;
+        if protected_endpoints(before, parsed, &tags, Some(p))
+            != protected_endpoints(after, &next.parsed, &tags, Some(profile))
         {
             return Err(PROTECTED_REFERENCE);
         }
     }
-    protect_strict_routes(&before.routing, &next.settings.routing)?;
-    for p in &before.profiles {
-        if let Some(profile) = next.settings.profiles.iter().find(|v| v.id == p.id) {
-            protect_strict_routes(&p.routing, &profile.routing)?;
+    let isp = &before.isp;
+    if isp.enabled {
+        if let Some(id) = &isp.entry_group {
+            let group = |s: &Settings| s.routing.groups.iter().find(|g| &g.id == id).cloned();
+            if group(before).is_none() || group(before) != group(after) {
+                return Err(PROTECTED_REFERENCE);
+            }
+        }
+        // Preserve the effective scope, including own/all and the local
+        // automatic-selection policy, even if another eligible source remains.
+        let entries = |s: &Settings| {
+            s.sources
+                .iter()
+                .filter(|m| isp.eligible_entry_source(m))
+                .map(|m| (m.id.clone(), m.in_auto))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let allowed = entries(before);
+        if allowed.is_empty() || allowed != entries(after) || allowed.keys().any(|id| next.invalidated.contains(id)) {
+            return Err(PROTECTED_REFERENCE);
         }
     }
     Ok(())
@@ -70,17 +147,21 @@ fn protect_strict_routes(old: &Routing, next: &Routing) -> SyncResult<()> {
         let safe = |enabled: bool, action: RuleAction, id: &Option<String>| {
             enabled && (action == RuleAction::Reject || (action == RuleAction::Proxy && targets(id)))
         };
-        if !next.groups.iter().any(|g| g.id == group.id && g.fail_closed && g.manual_member == group.manual_member)
-            || old.rules.iter().filter(|r| r.enabled && targets(&r.group)).any(|old| {
-                !next.rules.iter().any(|r| {
-                    r.id == old.id && r.kind == old.kind && r.value == old.value && safe(r.enabled, r.action, &r.group)
-                })
+        if !next.groups.iter().any(|g| {
+            g.id == group.id
+                && g.fail_closed
+                && g.manual_member == group.manual_member
+                && g.kind == group.kind
+                && g.members == group.members
+        }) || old.rules.iter().filter(|r| r.enabled && targets(&r.group)).any(|old| {
+            !next.rules.iter().any(|r| {
+                r.id == old.id && r.kind == old.kind && r.value == old.value && safe(r.enabled, r.action, &r.group)
             })
-            || old
-                .rule_sets
-                .iter()
-                .filter(|r| r.enabled && targets(&r.group))
-                .any(|old| !next.rule_sets.iter().any(|r| r.id == old.id && safe(r.enabled, r.action, &r.group)))
+        }) || old
+            .rule_sets
+            .iter()
+            .filter(|r| r.enabled && targets(&r.group))
+            .any(|old| !next.rule_sets.iter().any(|r| r.id == old.id && safe(r.enabled, r.action, &r.group)))
         {
             return Err(PROTECTED_REFERENCE);
         }
@@ -88,19 +169,141 @@ fn protect_strict_routes(old: &Routing, next: &Routing) -> SyncResult<()> {
     Ok(())
 }
 
+impl SyncMergePreview {
+    // A dependency can disappear even when the record itself was unchanged
+    // in the merge. Describe its effective state after resolving bindings.
+    fn binding_changed(&mut self, kind: SyncKind, id: &str, label: &str) {
+        let matches = |c: &SyncChange| c.kind == kind && c.sync_id == id;
+        if let Some(i) = self.unchanged.iter().position(matches) {
+            self.updated.push(self.unchanged.remove(i));
+        }
+        for change in self.updated.iter_mut().chain(&mut self.added).filter(|c| matches(c)) {
+            change.label = label.into();
+        }
+    }
+}
+
 impl Candidate {
-    fn sources(&mut self, local: &SyncPayload, merged: &SyncPayload) -> SyncResult<()> {
+    /// Report the bindings that survived materialization. An inline provider
+    /// may have become available, or a previously bound rule may now block.
+    pub(crate) fn describe_changes(
+        &self,
+        before: &Settings,
+        desired: &SyncPayload,
+        actual: &SyncPayload,
+        preview: &mut SyncMergePreview,
+    ) {
+        let pending = &self.settings.pending_sync_refs;
+        let missing = |kind, id: &str, label: &str| SyncChange { kind, sync_id: id.into(), label: label.into() };
+        for n in &desired.favorites {
+            if pending.favorites.contains(n) {
+                let id = merge::favorite_id(n);
+                preview.missing_refs.push(missing(SyncKind::Favorite, &id, "Unresolved favorite"));
+                if !actual.favorites.contains(n) {
+                    preview.binding_changed(SyncKind::Favorite, &id, "Pending favorite");
+                }
+            }
+        }
+        for p in &desired.profiles {
+            if pending.profiles.contains(p) {
+                preview.missing_refs.push(missing(SyncKind::Profile, &p.sync_id, "Unresolved profile"));
+            }
+            if actual.profiles.iter().find(|v| v.sync_id == p.sync_id) != Some(p) {
+                preview.binding_changed(SyncKind::Profile, &p.sync_id, "Profile bindings changed");
+            }
+        }
+        for g in &desired.routing.groups {
+            if pending.routing.groups.contains(g) {
+                preview.missing_refs.push(missing(SyncKind::Group, &g.sync_id, "Unresolved members"));
+                if !actual.routing.groups.contains(g) {
+                    preview.binding_changed(SyncKind::Group, &g.sync_id, "Pending group");
+                }
+            }
+        }
+        let mut blocked = |kind, id: &str| {
+            preview.missing_refs.push(missing(kind, id, "Unresolved group → Reject"));
+            preview.binding_changed(kind, id, "Unresolved group → Reject");
+        };
+        for r in &desired.routing.rules {
+            if pending.routing.rules.contains(r)
+                && r.group.is_some()
+                && actual.routing.rules.iter().any(|v| v.sync_id == r.sync_id && v.action == RuleAction::Reject)
+            {
+                blocked(SyncKind::Rule, &r.sync_id);
+            }
+        }
+        for s in &desired.routing.rule_sets {
+            if pending.routing.rule_sets.contains(s) && s.group.is_some() {
+                blocked(SyncKind::RuleSet, &s.id);
+            }
+        }
+        for r in &desired.routing.rules {
+            if pending.routing.rules.contains(r) && r.kind == RuleKind::ProcessPath {
+                preview.missing_refs.push(missing(SyncKind::Rule, &r.sync_id, "OS-specific process path"));
+            }
+        }
+        let absent = |e: &EgressIntent| matches!(e, EgressIntent::Node(n) if !actual.local_nodes.contains(n));
+        for c in &preview.pending_templates.isolation {
+            if absent(&c.egress) {
+                preview.missing_refs.push(missing(SyncKind::Isolation, &c.sync_id, "Missing egress"));
+            }
+        }
+        if preview.pending_templates.ai_guard.as_ref().and_then(|a| a.egress.as_ref()).is_some_and(absent) {
+            preview.missing_refs.push(missing(SyncKind::AiGuard, "ai_guard", "Missing egress"));
+        }
+        for (from, to, removing) in [(before, &self.settings, true), (&self.settings, before, false)] {
+            for g in from.routing.groups.iter().filter(|g| g.source_subscription.is_some()) {
+                let old = to.routing.groups.iter().find(|v| v.id == g.id);
+                let changes = match (old, removing) {
+                    (None, true) => &mut preview.deleted,
+                    (None, false) => &mut preview.added,
+                    (Some(v), false) if v != g => &mut preview.updated,
+                    _ => continue,
+                };
+                changes.push(SyncChange {
+                    kind: SyncKind::Group,
+                    sync_id: g.id.clone(),
+                    label: "Subscription group".into(),
+                });
+            }
+        }
+    }
+
+    fn sources(
+        &mut self,
+        local: &SyncPayload,
+        merged: &SyncPayload,
+        generate: &mut dyn FnMut() -> SyncResult<String>,
+    ) -> SyncResult<()> {
         let old = &self.settings;
         let mut used: HashSet<String> = self.parsed.values().flatten().map(|n| n.name.clone()).collect();
         used.extend(protected_tags(old).into_iter().cloned());
-        used.extend(old.routing.groups.iter().map(|g| format!("group-{}", g.id)));
+        for group in old.routing.groups.iter().chain(old.profiles.iter().flat_map(|p| &p.routing.groups)) {
+            used.insert(format!("group-{}", group.id));
+            used.extend(group.members.iter().cloned());
+        }
+        let required_providers: HashSet<_> = std::iter::once(&merged.routing)
+            .chain(merged.profiles.iter().map(|p| &p.routing))
+            .flat_map(|r| {
+                r.rules
+                    .iter()
+                    .filter_map(|v| v.group.as_ref())
+                    .chain(r.rule_sets.iter().filter_map(|v| v.group.as_ref()))
+            })
+            .filter(|target| !local.local_provider_groups.contains(target))
+            .filter_map(|target| match target {
+                GroupRef::Subscription { source_sync_id, .. } => Some(source_sync_id),
+                _ => None,
+            })
+            .collect();
+        let mut providers = Vec::new();
         let mut next = Vec::new();
         for s in &merged.sources {
             let prior = local.sources.iter().find(|v| v.sync_id == s.sync_id);
             let mut meta = match old.sources.iter().find(|v| v.sync_id.as_ref() == Some(&s.sync_id)) {
                 Some(value) => value.clone(),
                 None => {
-                    let id = if s.origin == "manual" { MANUAL_SOURCE.into() } else { format!("s{}", new_sync_id()?) };
+                    let id = if s.origin == "manual" { MANUAL_SOURCE.into() } else { format!("s{}", generate()?) };
                     if old.source(&id).is_some() {
                         return Err(INVALID_PAYLOAD);
                     }
@@ -113,36 +316,42 @@ impl Candidate {
                     }
                 }
             };
-            meta.name.clone_from(&s.name);
+            if prior.is_none_or(|old| old.name != s.name) {
+                meta.name.clone_from(&s.name);
+            }
             meta.enabled = s.enabled;
             meta.in_auto = s.in_auto;
             let changed = prior.is_none_or(|p| p.url != s.url || p.body != s.body)
                 || (s.origin == "manual" && local.manual_nodes != merged.manual_nodes);
-            if changed {
+            let rebuild = s.body.is_some() && required_providers.contains(&s.sync_id);
+            if changed || rebuild {
                 if let Some(nodes) = self.parsed.remove(&meta.id) {
                     for n in nodes {
                         used.remove(&n.name);
                     }
                 }
-                self.invalidated.insert(meta.id.clone());
-                meta.allow_insecure = false;
-                meta.format.clone_from(&s.format);
-                meta.updated_at = None;
-                meta.userinfo = None;
-                meta.last_error = None;
-                meta.skipped = 0;
-                meta.skipped_labels.clear();
-                let mut nodes = if s.origin == "manual" {
-                    self.manual.iter().map(|m| m.node.clone()).collect()
+                if changed {
+                    self.invalidated.insert(meta.id.clone());
+                    meta.allow_insecure = false;
+                    meta.format.clone_from(&s.format);
+                    meta.updated_at = None;
+                    meta.userinfo = None;
+                    meta.last_error = None;
+                    meta.skipped = 0;
+                    meta.skipped_labels.clear();
+                }
+                let mut report = if s.origin == "manual" {
+                    ParseReport { nodes: self.manual.iter().map(|m| m.node.clone()).collect(), ..Default::default() }
                 } else if let Some(body) = s.body.as_deref() {
-                    parse_any(body).map_err(|_| INVALID_PAYLOAD)?.1.nodes
+                    parse_any(body).map_err(|_| INVALID_PAYLOAD)?.1
                 } else {
-                    vec![]
+                    ParseReport::default()
                 };
-                meta.node_count = nodes.len();
-                if !nodes.is_empty() {
-                    meta.assign_tags(&mut nodes, &mut used);
-                    self.parsed.insert(meta.id.clone(), nodes);
+                meta.node_count = report.nodes.len();
+                if !report.nodes.is_empty() {
+                    meta.assign_report_tags(&mut report, &mut used);
+                    providers.push((meta.id.clone(), report.groups));
+                    self.parsed.insert(meta.id.clone(), report.nodes);
                 } else if s.url.is_none() {
                     meta.enabled = false;
                     meta.last_error = Some(crate::ctl::RESTORED_WITHOUT_CONTENT.into());
@@ -157,6 +366,19 @@ impl Candidate {
             }
         }
         self.settings.sources = next;
+        // Release stale groups first, then assign provider-scoped IDs using
+        // the final alias table, before attempting any rule or profile binding.
+        for id in &self.invalidated {
+            if !providers.iter().any(|(owner, _)| owner == id) {
+                self.settings.install_provider_groups(&self.parsed, id, &mut [], true);
+            }
+        }
+        for (id, mut groups) in providers {
+            self.settings.install_provider_groups(&self.parsed, &id, &mut groups, true);
+            if groups.iter().any(|g| !self.settings.routing.groups.iter().any(|v| v.id == g.id)) {
+                return Err(INVALID_PAYLOAD);
+            }
+        }
         Ok(())
     }
 }
@@ -164,7 +386,7 @@ impl Candidate {
 struct Bindings<'a> {
     settings: &'a Settings,
     nodes: HashMap<NodeRef, Option<String>>,
-    invalidated: &'a HashSet<String>,
+    local: &'a SyncPayload,
 }
 
 fn retain_or_replace<T>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &str) {
@@ -180,18 +402,46 @@ impl Bindings<'_> {
         self.nodes.get(node).cloned().flatten()
     }
 
-    fn routing(&self, old: &Routing, desired: &SyncRouting, pending: &mut SyncRouting) -> SyncResult<Routing> {
+    // A missing tag in the local projection can be temporarily unavailable.
+    // Preserve it. A concrete reference must still resolve to the same tag.
+    fn members_unchanged(&self, g: &SyncGroup, old: &PolicyGroup) -> bool {
+        let same = |(n, tag): (&NodeRef, &String)| {
+            n.source_sync_id.is_empty() || self.nodes.get(n).and_then(Option::as_ref) == Some(tag)
+        };
+        g.members.iter().zip(&old.members).all(same) && g.manual_member.iter().zip(&old.manual_member).all(same)
+    }
+
+    fn routing(
+        &self,
+        old: &Routing,
+        local: Option<&SyncRouting>,
+        desired: &SyncRouting,
+        pending: &mut SyncRouting,
+    ) -> SyncResult<Routing> {
         let mut next = Routing { cn_direct: old.cn_direct, ..Default::default() };
         // Generated groups cannot cross devices. Keep the receiver's own
         // definitions only while the original provider is still present.
-        next.groups.extend(
-            old.groups
-                .iter()
-                .filter(|g| g.source_subscription.as_ref().is_some_and(|id| !self.invalidated.contains(id)))
-                .cloned(),
-        );
+        next.groups.extend(old.groups.iter().filter(|g| g.source_subscription.is_some()).cloned());
+        // New profiles can also target generated subscription groups.
+        for provider in self.settings.routing.groups.iter().filter(|g| g.source_subscription.is_some()) {
+            if next.groups.iter().any(|g| g.id == provider.id) {
+                continue;
+            }
+            let Some(target) = group_ref(provider, self.settings) else { continue };
+            if desired.rules.iter().any(|r| r.group.as_ref() == Some(&target))
+                || desired.rule_sets.iter().any(|s| s.group.as_ref() == Some(&target))
+            {
+                next.groups.push(provider.clone());
+            }
+        }
         for g in &desired.groups {
             let previous = old.groups.iter().find(|v| v.sync_id.as_ref() == Some(&g.sync_id));
+            if let Some(old_group) = previous {
+                if local.is_some_and(|l| l.groups.contains(g)) && self.members_unchanged(g, old_group) {
+                    next.groups.push(old_group.clone());
+                    continue;
+                }
+            }
             let members: Option<Vec<_>> = g.members.iter().map(|n| self.resolve(n)).collect();
             let pin = g.manual_member.as_ref().and_then(|n| self.resolve(n));
             let Some(members) = members.filter(|_| pin.is_some() == g.manual_member.is_some()) else {
@@ -215,6 +465,9 @@ impl Bindings<'_> {
                 fail_closed: g.fail_closed,
             });
         }
+        // Rebuilding a table must not change the primary group by moving
+        // every generated group ahead of existing custom groups.
+        next.groups.sort_by_key(|g| old.groups.iter().position(|v| v.id == g.id).unwrap_or(usize::MAX));
         let group = |target: &GroupRef| {
             if matches!(target, GroupRef::Custom(id) if pending.groups.iter().any(|g|g.sync_id==*id)) {
                 return None;
@@ -232,6 +485,15 @@ impl Bindings<'_> {
                 }
                 continue;
             }
+            if let Some(existing) = previous {
+                if local.is_some_and(|l| l.rules.contains(r))
+                    && (existing.group.is_none() && r.group.is_none()
+                        || old.groups.iter().any(|g| Some(&g.id) == existing.group.as_ref() && next.groups.contains(g)))
+                {
+                    next.rules.push(existing.clone());
+                    continue;
+                }
+            }
             let target = r.group.as_ref().and_then(group);
             let blocked = r.group.is_some() && target.is_none();
             if blocked {
@@ -239,16 +501,12 @@ impl Bindings<'_> {
             } else if r.action != RuleAction::Reject {
                 pending.rules.retain(|v| v.sync_id != r.sync_id);
             }
-            next.rules.push(UserRule {
-                sync_id: Some(r.sync_id.clone()),
-                id: previous.map_or_else(|| format!("r{}", r.sync_id), |v| v.id.clone()),
-                kind: r.kind,
-                value: r.value.clone(),
-                enabled: r.enabled,
-                note: r.note.clone(),
-                group: target,
-                action: if blocked { RuleAction::Reject } else { r.action },
-            });
+            let id = previous.map_or_else(|| format!("r{}", r.sync_id), |v| v.id.clone());
+            let mut rule = r.to_rule(id, target);
+            if blocked {
+                rule.action = RuleAction::Reject;
+            }
+            next.rules.push(rule);
         }
         for s in &desired.rule_sets {
             let target = s.group.as_ref().and_then(group);
@@ -289,9 +547,12 @@ impl Bindings<'_> {
             return Ok(None);
         }
         profile.sources = sources;
-        profile.name.clone_from(&p.name);
+        let local = self.local.profiles.iter().find(|v| v.sync_id == p.sync_id);
+        if local.is_none_or(|v| v.name != p.name) {
+            profile.name.clone_from(&p.name);
+        }
         let mut missing = SyncRouting::default();
-        profile.routing = self.routing(&profile.routing, &p.routing, &mut missing)?;
+        profile.routing = self.routing(&profile.routing, local.map(|v| &v.routing), &p.routing, &mut missing)?;
         if missing != SyncRouting::default() {
             return Ok(None);
         }
@@ -303,8 +564,10 @@ impl Bindings<'_> {
 pub(crate) fn materialize(
     settings: &Settings,
     parsed: &Parsed,
+    mut records: Vec<ManualRecord>,
     local: &SyncPayload,
     merged: &SyncMerge,
+    generate: &mut dyn FnMut() -> SyncResult<String>,
 ) -> SyncResult<Candidate> {
     let p = &merged.payload;
     p.validate()?;
@@ -312,18 +575,30 @@ pub(crate) fn materialize(
         .manual_nodes
         .iter()
         .map(|n| {
+            // The portable name can be a redaction. Keep the original tag
+            // and credentials for unchanged local records, including on disk.
+            if local.manual_nodes.contains(n) {
+                let index =
+                    records.iter().position(|r| r.sync_id.as_ref() == Some(&n.sync_id)).ok_or(INVALID_PAYLOAD)?;
+                return Ok(records.swap_remove(index));
+            }
             let node = manual::normalize_node(n.node().ok_or(INVALID_PAYLOAD)?).map_err(|_| INVALID_PAYLOAD)?;
             Ok(ManualRecord { sync_id: Some(n.sync_id.clone()), node })
         })
         .collect::<SyncResult<Vec<_>>>()?;
     let mut next =
         Candidate { settings: settings.clone(), parsed: parsed.clone(), manual, invalidated: HashSet::new() };
-    next.sources(local, p)?;
+    next.sources(local, p, generate)?;
     let mut nodes = HashMap::new();
-    for (tag, n) in node_index(&next.settings, &next.parsed, &next.manual) {
+    let mut labels = publication::Redactions::default();
+    labels.include_payload(p);
+    labels.include_nodes(next.parsed.values().flatten().map(|n| &n.kind));
+    for (tag, mut n) in node_index(&next.settings, &next.parsed, &next.manual) {
+        // Match the published reference, but bind it to the raw local tag.
+        labels.label(&mut n.name);
         nodes.entry(n).and_modify(|v| *v = None).or_insert(Some(tag));
     }
-    let bindings = Bindings { settings: &next.settings, nodes, invalidated: &next.invalidated };
+    let bindings = Bindings { settings: &next.settings, nodes, local };
     let mut pending = settings.pending_sync_refs.clone();
     let mut favorites = Vec::new();
     for n in &p.favorites {
@@ -336,14 +611,22 @@ pub(crate) fn materialize(
             pending.favorites.push(n.clone());
         }
     }
-    let routing = if local.routing == p.routing && next.invalidated.is_empty() {
+    let routing = if local.routing == p.routing
+        && next.settings.routing == settings.routing
+        && p.routing.groups.iter().all(|g| {
+            settings
+                .routing
+                .groups
+                .iter()
+                .any(|old| old.sync_id.as_ref() == Some(&g.sync_id) && bindings.members_unchanged(g, old))
+        }) {
         settings.routing.clone()
     } else {
-        bindings.routing(&settings.routing, &p.routing, &mut pending.routing)?
+        bindings.routing(&next.settings.routing, Some(&local.routing), &p.routing, &mut pending.routing)?
     };
     let mut profiles = Vec::new();
     for profile in &p.profiles {
-        let previous = settings.profiles.iter().find(|v| v.sync_id.as_ref() == Some(&profile.sync_id));
+        let previous = next.settings.profiles.iter().find(|v| v.sync_id.as_ref() == Some(&profile.sync_id));
         if let Some(restored) = bindings.profile(profile, previous)? {
             profiles.push(restored);
             pending.profiles.retain(|v| v.sync_id != profile.sync_id);
@@ -355,6 +638,7 @@ pub(crate) fn materialize(
         }
     }
     let s = &mut next.settings;
+    s.sync_aliases.clone_from(&p.local_aliases);
     s.routing = routing;
     s.profiles = profiles;
     s.favorite_nodes = favorites;

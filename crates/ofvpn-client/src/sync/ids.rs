@@ -10,7 +10,10 @@ pub fn new_sync_id() -> SyncResult<String> {
     Ok(hex::encode(bytes))
 }
 
-fn ensure<'a>(ids: impl Iterator<Item = &'a mut Option<String>>) -> SyncResult<bool> {
+fn ensure<'a>(
+    ids: impl Iterator<Item = &'a mut Option<String>>,
+    generate: &mut dyn FnMut() -> SyncResult<String>,
+) -> SyncResult<bool> {
     let mut changed = false;
     let mut seen = HashSet::new();
     for id in ids {
@@ -20,7 +23,7 @@ fn ensure<'a>(ids: impl Iterator<Item = &'a mut Option<String>>) -> SyncResult<b
         {
             continue;
         }
-        let fresh = new_sync_id()?;
+        let fresh = generate()?;
         seen.insert(fresh.clone());
         *id = Some(fresh);
         changed = true;
@@ -28,20 +31,31 @@ fn ensure<'a>(ids: impl Iterator<Item = &'a mut Option<String>>) -> SyncResult<b
     Ok(changed)
 }
 
-fn routing_ids(routing: &mut Routing) -> SyncResult<bool> {
-    let rules = ensure(routing.rules.iter_mut().map(|r| &mut r.sync_id))?;
-    let groups = ensure(routing.groups.iter_mut().filter(|g| g.source_subscription.is_none()).map(|g| &mut g.sync_id))?;
+fn routing_ids(routing: &mut Routing, generate: &mut dyn FnMut() -> SyncResult<String>) -> SyncResult<bool> {
+    let rules = ensure(routing.rules.iter_mut().map(|r| &mut r.sync_id), generate)?;
+    let groups = ensure(
+        routing.groups.iter_mut().filter(|g| g.source_subscription.is_none()).map(|g| &mut g.sync_id),
+        generate,
+    )?;
     Ok(rules || groups)
 }
 
 /// Run on a snapshot. Persist it together with the updated manual body only
 /// when committing an export/apply. Preview must be side-effect free.
 pub fn ensure_sync_ids(settings: &mut Settings, manual: &mut [ManualRecord]) -> SyncResult<bool> {
-    let mut changed = ensure(settings.sources.iter_mut().map(|s| &mut s.sync_id))?;
-    changed |= ensure(settings.profiles.iter_mut().map(|p| &mut p.sync_id))?;
-    changed |= ensure(settings.cages.iter_mut().map(|c| &mut c.sync_id))?;
-    changed |= ensure(manual.iter_mut().map(|m| &mut m.sync_id))?;
-    changed |= routing_ids(&mut settings.routing)?;
+    assign_sync_ids(settings, manual, &mut new_sync_id)
+}
+
+pub(crate) fn assign_sync_ids(
+    settings: &mut Settings,
+    manual: &mut [ManualRecord],
+    generate: &mut dyn FnMut() -> SyncResult<String>,
+) -> SyncResult<bool> {
+    let mut changed = ensure(settings.sources.iter_mut().map(|s| &mut s.sync_id), generate)?;
+    changed |= ensure(settings.profiles.iter_mut().map(|p| &mut p.sync_id), generate)?;
+    changed |= ensure(settings.cages.iter_mut().map(|c| &mut c.sync_id), generate)?;
+    changed |= ensure(manual.iter_mut().map(|m| &mut m.sync_id), generate)?;
+    changed |= routing_ids(&mut settings.routing, generate)?;
     // A profile is a snapshot. Giving its copy of an existing rule or group
     // a different identity would silently invalidate active_profile().
     let rules: HashMap<_, _> = settings.routing.rules.iter().map(|r| (&r.id, &r.sync_id)).collect();
@@ -63,7 +77,7 @@ pub fn ensure_sync_ids(settings: &mut Settings, manual: &mut [ManualRecord]) -> 
                 }
             }
         }
-        changed |= routing_ids(&mut p.routing)?;
+        changed |= routing_ids(&mut p.routing, generate)?;
     }
     Ok(changed)
 }

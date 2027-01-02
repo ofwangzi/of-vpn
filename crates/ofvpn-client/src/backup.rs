@@ -33,7 +33,7 @@ use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const BACKUP_FORMAT: &str = "ofvpn-backup";
 /// Bumped only for a change a reader of the previous version could not handle.
@@ -105,7 +105,7 @@ impl std::io::Write for LimitedJson {
 }
 
 fn limited_json(value: &impl Serialize, pretty: bool, limit: usize) -> Result<String, String> {
-    let mut out = LimitedJson { bytes: Zeroizing::new(Vec::new()), limit };
+    let mut out = LimitedJson { bytes: Zeroizing::new(Vec::with_capacity(limit)), limit };
     let result =
         if pretty { serde_json::to_writer_pretty(&mut out, value) } else { serde_json::to_writer(&mut out, value) };
     result.map_err(|e| match (e.is_io(), limit) {
@@ -159,16 +159,34 @@ pub struct EncryptedBackupEnvelope {
 /// The parts of the setup that live in the secret store rather than in `settings.json`.
 ///
 /// Empty when the user exported a backup without secrets — which is the default.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct BackupSecrets {
     /// source id -> subscription URL (only sources whose `origin` is `url`)
+    #[serde(default)]
     pub urls: BTreeMap<String, String>,
     /// source id -> pasted link list / Clash YAML (only sources whose `origin` is `inline`).
     /// A URL source's cached body is not included: it can be fetched again.
+    #[serde(default)]
     pub bodies: BTreeMap<String, String>,
     pub upload_key: Option<String>,
     pub isp_password: Option<String>,
+}
+
+impl std::fmt::Debug for BackupSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupSecrets").finish_non_exhaustive()
+    }
+}
+
+impl Drop for BackupSecrets {
+    fn drop(&mut self) {
+        for value in self.urls.values_mut().chain(self.bodies.values_mut()) {
+            value.zeroize();
+        }
+        self.upload_key.zeroize();
+        self.isp_password.zeroize();
+    }
 }
 
 impl BackupSecrets {
@@ -479,6 +497,12 @@ impl Backup {
         let mut v: Value =
             serde_json::from_str(without_bom(text)).map_err(|_| "这不是一个有效的 JSON 文件".to_string())?;
         let obj = v.as_object_mut().ok_or_else(|| "不是 ofVPN 的备份文件".to_string())?;
+        // Move the existing allocations into their wiping owner before any
+        // validation can fail, including validation of the settings section.
+        let mut secrets: BackupSecrets = match obj.remove("secrets") {
+            None => BackupSecrets::default(),
+            Some(v) => serde_json::from_value(v).map_err(|_| "备份密钥段损坏，未恢复任何内容".to_string())?,
+        };
         if obj.get("format").and_then(Value::as_str) != Some(BACKUP_FORMAT) {
             return Err("不是 ofVPN 的备份文件".into());
         }
@@ -559,16 +583,14 @@ impl Backup {
         // 笼端口是本机 loopback 分配结果：换机器后重新分配，避免把别的机器上的端口带过来。
         settings.cage_ports.clear();
         settings.cage_probe_port = None;
-        let mut secrets: BackupSecrets = match obj.remove("secrets") {
-            None => BackupSecrets::default(),
-            Some(v) => serde_json::from_value(v).map_err(|_| "备份密钥段损坏，未恢复任何内容".to_string())?,
-        };
         for (id, url) in &secrets.urls {
             if !settings.sources.iter().any(|s| &s.id == id && s.origin == "url")
                 || url.len() > 2560
                 || url.trim() != url
                 || url.chars().any(char::is_control)
-                || ofvpn_core::subscription::validate_subscription_url(url, true).is_err()
+                || ofvpn_core::subscription::validate_subscription_url(url, true)
+                    .map(|url| Zeroizing::new(String::from(url)))
+                    .is_err()
             {
                 return Err("备份中的订阅链接无效或没有对应的订阅".into());
             }
@@ -590,10 +612,10 @@ impl Backup {
             parsed.insert(id.clone(), nodes);
         }
         if secrets.upload_key.as_ref().is_some_and(|s| s.trim().is_empty()) {
-            secrets.upload_key = None;
+            secrets.upload_key.zeroize();
         }
         if secrets.isp_password.as_ref().is_some_and(String::is_empty) {
-            secrets.isp_password = None;
+            secrets.isp_password.zeroize();
         }
         if secrets.upload_key.as_ref().is_some_and(|s| s.len() > 2560)
             || secrets.isp_password.as_ref().is_some_and(|s| s.len() > 2560)

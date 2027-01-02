@@ -16,6 +16,56 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
+#[cfg(test)]
+thread_local! {
+    static WIPED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: a valid exclusive byte reference. Volatile stores keep the
+        // compiler from eliding the wipe just before deallocation.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    {
+        assert!(bytes.iter().all(|&b| b == 0));
+        WIPED_BYTES.set(WIPED_BYTES.get() + bytes.len());
+    }
+}
+
+/// Scratch storage for unencoded bytes. Covers partial reads and failed
+/// conversions, which cannot yet be owned by a UTF-8 Secret.
+pub(crate) struct SecretBytes<T: AsMut<[u8]>>(pub T);
+
+impl<T: AsMut<[u8]>> Drop for SecretBytes<T> {
+    fn drop(&mut self) {
+        wipe_bytes(self.0.as_mut());
+    }
+}
+
+// Validate the OS-owned plaintext before copying it into its final owner.
+// The caller releases the now-wiped allocation with the matching Windows API.
+#[cfg(any(windows, test))]
+fn read_plaintext(bytes: &mut [u8]) -> Option<Secret> {
+    let plain = SecretBytes(bytes);
+    std::str::from_utf8(plain.0).ok().map(Secret::new)
+}
+
+pub(crate) fn wipe(value: &mut String) {
+    let mut bytes = std::mem::take(value).into_bytes();
+    // Include any bytes left over from a shorter edit.
+    bytes.resize(bytes.capacity(), 0);
+    wipe_bytes(&mut bytes);
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
 impl Secret {
     pub fn new(s: impl Into<String>) -> Self {
         Secret(s.into())
@@ -23,12 +73,16 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+    /// Transfer the allocation to another owner responsible for wiping it.
+    pub fn into_string(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
     /// 32 random bytes, hex-encoded (64 chars). Used for the clash_api secret.
     pub fn random_hex32() -> Self {
         use rand::TryRng;
-        let mut b = [0u8; 32];
-        rand::rngs::SysRng.try_fill_bytes(&mut b).expect("OS randomness unavailable");
-        Secret(hex::encode(b))
+        let mut b = SecretBytes([0u8; 32]);
+        rand::rngs::SysRng.try_fill_bytes(&mut b.0).expect("OS randomness unavailable");
+        Secret(hex::encode(b.0.as_slice()))
     }
 }
 
@@ -74,10 +128,22 @@ pub trait SecretStore {
     }
 }
 
+// The development store holds plaintext here. Give even unrequested and
+// replaced entries a wiping owner without making Secret serializable.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+struct StoredValue(String);
+
+impl Drop for StoredValue {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
 /// Map of key → encoded value stored as JSON with atomic replace.
-fn read_map(path: &Path) -> Result<BTreeMap<String, String>> {
+fn read_map(path: &Path) -> Result<BTreeMap<String, StoredValue>> {
     match std::fs::read(path) {
-        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Ok(b) => Ok(serde_json::from_slice(&SecretBytes(b).0)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(e.into()),
     }
@@ -145,13 +211,11 @@ impl Drop for StoreLock {
 }
 
 /// Called only with StoreLock held by the caller.
-fn write_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
-    use std::io::Write;
+fn write_map(path: &Path, map: &BTreeMap<String, StoredValue>) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), rand::random::<u64>()));
-    let bytes = serde_json::to_vec_pretty(map)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -162,7 +226,7 @@ fn write_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
     }
     let mut file = options.open(&tmp)?;
     let result = (|| -> std::io::Result<()> {
-        file.write_all(&bytes)?;
+        serde_json::to_writer_pretty(&mut file, map)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
@@ -188,12 +252,12 @@ impl FileStore {
 impl SecretStore for FileStore {
     fn get(&self, key: &str) -> Result<Option<Secret>> {
         let _lock = StoreLock::acquire(&self.path)?;
-        Ok(read_map(&self.path)?.get(key).cloned().map(Secret))
+        Ok(read_map(&self.path)?.remove(key).map(|mut v| Secret(std::mem::take(&mut v.0))))
     }
     fn set(&self, key: &str, value: &Secret) -> Result<()> {
         let _lock = StoreLock::acquire(&self.path)?;
         let mut m = read_map(&self.path)?;
-        m.insert(key.into(), value.0.clone());
+        m.insert(key.into(), StoredValue(value.0.clone()));
         write_map(&self.path, &m)
     }
     fn delete(&self, key: &str) -> Result<()> {
@@ -259,11 +323,17 @@ mod credman {
             }
             let value = unsafe {
                 let c = &*pcred;
-                let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+                // CredReadW returns a private allocation. A zero-length
+                // credential can have a null blob pointer.
+                let value = if c.CredentialBlobSize == 0 {
+                    Some(Secret::new(""))
+                } else {
+                    read_plaintext(std::slice::from_raw_parts_mut(c.CredentialBlob, c.CredentialBlobSize as usize))
+                };
                 CredFree(pcred as _);
-                bytes
+                value
             };
-            String::from_utf8(value).map(|s| Some(Secret(s))).map_err(|_| Error::Secret("corrupt credential".into()))
+            value.map(Some).ok_or_else(|| Error::Secret("corrupt credential".into()))
         }
 
         fn set(&self, key: &str, value: &Secret) -> Result<()> {
@@ -361,7 +431,7 @@ mod dpapi {
         Ok(v)
     }
 
-    fn unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
+    fn unprotect(cipher: &[u8]) -> Result<Secret> {
         let input = blob(cipher);
         let entropy = blob(ENTROPY);
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
@@ -380,9 +450,15 @@ mod dpapi {
         if ok == 0 {
             return Err(Error::Secret("CryptUnprotectData failed".into()));
         }
-        let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+        // SAFETY: this successful call returned an exclusively owned output
+        // allocation. Avoid making a slice from a null pointer for empty data.
+        let value = if out.cbData == 0 {
+            Some(Secret::new(""))
+        } else {
+            read_plaintext(unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) })
+        };
         unsafe { LocalFree(out.pbData as _) };
-        Ok(v)
+        value.ok_or_else(|| Error::Secret("corrupt entry".into()))
     }
 
     impl SecretStore for DpapiStore {
@@ -390,14 +466,13 @@ mod dpapi {
             let _lock = StoreLock::acquire(&self.path)?;
             let m = read_map(&self.path)?;
             let Some(enc) = m.get(key) else { return Ok(None) };
-            let raw = STANDARD.decode(enc).map_err(|_| Error::Secret("corrupt entry".into()))?;
-            let plain = unprotect(&raw)?;
-            Ok(Some(Secret(String::from_utf8(plain).map_err(|_| Error::Secret("corrupt entry".into()))?)))
+            let raw = STANDARD.decode(&enc.0).map_err(|_| Error::Secret("corrupt entry".into()))?;
+            unprotect(&raw).map(Some)
         }
         fn set(&self, key: &str, value: &Secret) -> Result<()> {
             let _lock = StoreLock::acquire(&self.path)?;
             let mut m = read_map(&self.path)?;
-            m.insert(key.into(), STANDARD.encode(protect(value.0.as_bytes())?));
+            m.insert(key.into(), StoredValue(STANDARD.encode(protect(value.0.as_bytes())?)));
             write_map(&self.path, &m)
         }
         fn delete(&self, key: &str) -> Result<()> {
@@ -412,6 +487,36 @@ mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_plaintext_buffer_is_wiped_even_on_invalid_utf8() {
+        let mut valid = *b"dummy";
+        let value = read_plaintext(&mut valid).unwrap();
+        assert!(value.expose() == "dummy");
+        assert_eq!(valid, [0; 5]);
+        let mut invalid = [b'x', u8::MAX];
+        assert!(read_plaintext(&mut invalid).is_none());
+        assert_eq!(invalid, [0; 2]);
+    }
+
+    #[test]
+    fn sync_secret_and_protocol_clones_are_wiped_on_early_return() {
+        use crate::node::NodeKind;
+        let secret = Secret::new("dummy");
+        let kind = NodeKind::Shadowsocks { method: "test".into(), password: "dummy".into() };
+        let fail = || -> std::result::Result<(), ()> {
+            let _staged = secret.clone();
+            let _parsed = kind.clone();
+            Err(())
+        };
+        // Observe the zeroed allocations before release, never read freed memory.
+        WIPED_BYTES.set(0);
+        assert!(fail().is_err());
+        assert!(WIPED_BYTES.get() >= 2 * secret.expose().len());
+        let before = WIPED_BYTES.get();
+        drop((secret, kind));
+        assert!(WIPED_BYTES.get() >= before + 2 * "dummy".len());
+    }
 
     fn concurrent_updates(make: fn(PathBuf) -> Box<dyn SecretStore + Send + Sync>, label: &str) {
         use std::sync::{Arc, Barrier};
