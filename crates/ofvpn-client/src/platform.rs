@@ -490,13 +490,13 @@ pub fn has_global_ipv6() -> bool {
     UdpSocket::bind("[::]:0").and_then(|s| s.connect("[2001:4860:4860::8888]:53")).is_ok()
 }
 
-/// 监听 Windows 网卡变更（`NotifyIpInterfaceChange`）和系统睡眠唤醒事件（`WM_POWERBROADCAST`）。
+/// 监听 Windows 网卡、路由变化以及系统睡眠唤醒事件。
 #[cfg(windows)]
 pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>) {
     use core::ffi::c_void;
     use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+        NotifyIpInterfaceChange, NotifyRouteChange2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
     };
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -508,16 +508,17 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
 
     type Cb = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
 
-    unsafe extern "system" fn ip_iface_cb(
-        ctx: *const c_void,
-        _row: *const MIB_IPINTERFACE_ROW,
-        _ty: MIB_NOTIFICATION_TYPE,
-    ) {
-        if ctx.is_null() {
-            return;
+    type Signal = std::sync::mpsc::SyncSender<()>;
+    unsafe extern "system" fn ip_iface_cb(ctx: *const c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) {
+        if let Some(tx) = (ctx as *const Signal).as_ref() {
+            let _ = tx.try_send(());
         }
-        let cb = &*(ctx as *const Cb);
-        cb("network");
+    }
+
+    unsafe extern "system" fn route_cb(ctx: *const c_void, _: *const MIB_IPFORWARD_ROW2, _: MIB_NOTIFICATION_TYPE) {
+        if let Some(tx) = (ctx as *const Signal).as_ref() {
+            let _ = tx.try_send(());
+        }
     }
 
     unsafe extern "system" fn power_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -533,16 +534,35 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    let cb_net = on_change.clone();
-    std::thread::spawn(move || unsafe {
-        let mut handle: HANDLE = std::ptr::null_mut();
-        let ctx = Box::into_raw(Box::new(cb_net)) as *const c_void;
-        let rc = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_iface_cb), ctx, false, &mut handle);
-        if rc != 0 {
-            let _ = Box::from_raw(ctx as *mut Cb);
-            log::warn!("NotifyIpInterfaceChange failed: {rc}");
-        }
-    });
+    // A route can change without an interface change. Keep IP Helper callbacks nonblocking
+    // and coalesce bursts (sing-box and corporate VPNs can install many routes at once).
+    for route in [true, false] {
+        let cb = on_change.clone();
+        std::thread::spawn(move || {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            // Like the watcher itself, the context must live until process exit on success.
+            let ctx = Box::into_raw(Box::new(tx));
+            let mut handle: HANDLE = std::ptr::null_mut();
+            let rc = unsafe {
+                if route {
+                    NotifyRouteChange2(AF_UNSPEC, Some(route_cb), ctx.cast(), false, &mut handle)
+                } else {
+                    NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_iface_cb), ctx.cast(), false, &mut handle)
+                }
+            };
+            let reason = if route { "route" } else { "network" };
+            if rc != 0 {
+                unsafe { drop(Box::from_raw(ctx)) };
+                log::warn!("failed to watch {reason} changes: {rc}");
+                return;
+            }
+            while rx.recv().is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let _ = rx.try_recv();
+                cb(reason);
+            }
+        });
+    }
 
     std::thread::spawn(move || unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -600,23 +620,62 @@ pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
     matches!(adapter_kind(alias, desc), AdapterKind::Proxy(_) | AdapterKind::Wintun | AdapterKind::Tap)
 }
 
-/// 采集当前系统的网络适配器、路由表与系统代理快照，供 `ofvpn_core::netguard` 做确定性冲突与企业 VPN 分析。
-#[cfg(windows)]
-pub fn capture_network_snapshot() -> ofvpn_core::netguard::NetworkSnapshot {
-    ofvpn_core::netguard::NetworkSnapshot {
-        adapters: collect_windows_adapters(),
-        routes: collect_windows_routes(),
-        system_proxy: read_windows_system_proxy(),
+/// A partial capture can prove a conflict but cannot establish a safe network.
+#[derive(Debug, Default)]
+pub(crate) struct NetworkCapture {
+    pub snapshot: ofvpn_core::netguard::NetworkSnapshot,
+    pub incomplete: bool,
+}
+
+/// Callers that need a complete snapshot must never accept a partial capture.
+pub fn capture_network_snapshot() -> Result<ofvpn_core::netguard::NetworkSnapshot, String> {
+    let capture = capture_network()?;
+    if capture.incomplete {
+        return Err("incomplete adapter/route snapshot".into());
     }
+    Ok(capture.snapshot)
+}
+
+/// The controller adds the same WinINet state used for ownership checks and writes.
+#[cfg(windows)]
+pub(crate) fn capture_network() -> Result<NetworkCapture, String> {
+    let mut loopbacks = Vec::new();
+    let adapters = collect_windows_adapters(&mut loopbacks)?;
+    let routes = collect_windows_routes()?;
+    checked_network_snapshot(adapters, routes, &loopbacks)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn checked_network_snapshot(
+    mut adapters: Vec<ofvpn_core::netguard::AdapterInfo>,
+    mut routes: Vec<ofvpn_core::netguard::RouteEntry>,
+    loopbacks: &[u64],
+) -> Result<NetworkCapture, String> {
+    // GetIpForwardTable2 includes routes for the software loopback skipped by the adapter walk.
+    routes.retain(|r| r.interface_luid == 0 || !loopbacks.contains(&r.interface_luid));
+    // A physically offline machine can legitimately have no non-loopback routes.
+    if adapters.is_empty() || (routes.is_empty() && adapters.iter().any(|a| a.oper_up)) {
+        return Err("incomplete adapter/route snapshot".into());
+    }
+    // IP Helper calls aren't atomic. Keep the matched evidence, never count
+    // orphaned routes as physical or use this sample to authorize a start.
+    let adapter_count = adapters.len();
+    adapters.retain(|a| !a.oper_up || (a.luid != 0 && !a.description.is_empty()));
+    let route_count = routes.len();
+    routes.retain(|r| r.interface_luid != 0 && adapters.iter().any(|a| a.luid == r.interface_luid));
+    Ok(NetworkCapture {
+        incomplete: adapter_count != adapters.len() || route_count != routes.len(),
+        snapshot: ofvpn_core::netguard::NetworkSnapshot { adapters, routes, system_proxy: None },
+    })
 }
 
 #[cfg(windows)]
-fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
+fn collect_windows_adapters(loopbacks: &mut Vec<u64>) -> Result<Vec<ofvpn_core::netguard::AdapterInfo>, String> {
     use ofvpn_core::netguard::{adapter_kind, AdapterInfo, AdapterKind};
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK,
-        IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_ALL_INTERFACES, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_PPP,
+        IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
@@ -630,7 +689,7 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
         let rc = unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_UNSPEC),
-                GAA_FLAG_INCLUDE_PREFIX,
+                GAA_FLAG_INCLUDE_ALL_INTERFACES | GAA_FLAG_INCLUDE_PREFIX,
                 std::ptr::null(),
                 buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
                 &mut size,
@@ -641,12 +700,11 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
             break;
         }
         if rc != ERROR_BUFFER_OVERFLOW || size == 0 {
-            log::warn!("GetAdaptersAddresses failed: {rc}");
-            return Vec::new();
+            return Err(format!("GetAdaptersAddresses failed: {rc}"));
         }
     }
     if !ok || size == 0 {
-        return Vec::new();
+        return Err("GetAdaptersAddresses returned no stable snapshot".into());
     }
 
     let mut adapters = Vec::new();
@@ -657,6 +715,7 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
         while !cur.is_null() {
             let a = &*cur;
             if a.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                loopbacks.push(a.Luid.Value);
                 cur = a.Next.cast_const();
                 continue;
             }
@@ -734,11 +793,11 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
             cur = a.Next.cast_const();
         }
     }
-    adapters
+    Ok(adapters)
 }
 
 #[cfg(windows)]
-fn collect_windows_routes() -> Vec<ofvpn_core::netguard::RouteEntry> {
+fn collect_windows_routes() -> Result<Vec<ofvpn_core::netguard::RouteEntry>, String> {
     use ofvpn_core::netguard::RouteEntry;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use windows_sys::Win32::Foundation::NO_ERROR;
@@ -748,8 +807,7 @@ fn collect_windows_routes() -> Vec<ofvpn_core::netguard::RouteEntry> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) };
     if rc != NO_ERROR || table.is_null() {
-        log::warn!("GetIpForwardTable2 failed: {rc}");
-        return Vec::new();
+        return Err(format!("GetIpForwardTable2 failed: {rc}"));
     }
 
     let mut routes = Vec::new();
@@ -759,7 +817,8 @@ fn collect_windows_routes() -> Vec<ofvpn_core::netguard::RouteEntry> {
         routes.reserve(count);
         for row in rows {
             let Some(destination) = sockaddr_inet_to_ip(&row.DestinationPrefix.Prefix) else {
-                continue;
+                FreeMibTable(table.cast_const().cast());
+                return Err("invalid route destination".into());
             };
             let next_hop = sockaddr_inet_to_ip(&row.NextHop).unwrap_or(match destination {
                 IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -776,73 +835,7 @@ fn collect_windows_routes() -> Vec<ofvpn_core::netguard::RouteEntry> {
         }
         FreeMibTable(table.cast_const().cast());
     }
-    routes
-}
-
-#[cfg(windows)]
-fn read_windows_system_proxy() -> Option<ofvpn_core::netguard::SystemProxyInfo> {
-    use ofvpn_core::netguard::SystemProxyInfo;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
-
-    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-    let enable_name = wide("ProxyEnable");
-    let server_name = wide("ProxyServer");
-
-    let mut enable_val = 0u32;
-    let mut enable_bytes = std::mem::size_of::<u32>() as u32;
-    let enable_rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            enable_name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut enable_val as *mut u32).cast(),
-            &mut enable_bytes,
-        )
-    };
-    let has_enable = enable_rc == ERROR_SUCCESS;
-
-    let mut server_bytes = 0u32;
-    let server_size_rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            server_name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut server_bytes,
-        )
-    };
-    let server = if server_size_rc == ERROR_SUCCESS && server_bytes > 0 && server_bytes <= 64 * 1024 {
-        let mut buf = vec![0u16; (server_bytes as usize).div_ceil(2)];
-        let rc = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                server_name.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut server_bytes,
-            )
-        };
-        if rc == ERROR_SUCCESS {
-            let units = (server_bytes as usize / 2).min(buf.len());
-            Some(utf16_z(&buf[..units]))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if !has_enable && server.is_none() {
-        return None;
-    }
-    Some(SystemProxyInfo { enabled: has_enable && enable_val != 0, server: server.unwrap_or_default() })
+    Ok(routes)
 }
 
 #[cfg(windows)]
@@ -912,8 +905,8 @@ unsafe fn sockaddr_inet_to_ip(
 }
 
 #[cfg(not(windows))]
-pub fn capture_network_snapshot() -> ofvpn_core::netguard::NetworkSnapshot {
-    ofvpn_core::netguard::NetworkSnapshot::default()
+pub(crate) fn capture_network() -> Result<NetworkCapture, String> {
+    Ok(NetworkCapture::default())
 }
 
 /// 外链白名单校验：仅允许打开官方 GitHub 仓库及其 Issues / Releases 页面，防止任意 URI scheme 注入。
@@ -1031,6 +1024,33 @@ pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{is_allowed_external_url, is_conflicting_tun_adapter};
+
+    #[test]
+    fn snapshot_excludes_loopback_routes_but_rejects_unmatched_interfaces() {
+        use ofvpn_core::netguard::{AdapterInfo, RouteEntry};
+        let adapters =
+            vec![AdapterInfo { luid: 2, oper_up: true, description: "Ethernet".into(), ..Default::default() }];
+        let route = |luid| RouteEntry {
+            interface_index: 1,
+            interface_luid: luid,
+            destination: [0; 4].into(),
+            prefix_len: 0,
+            next_hop: [0; 4].into(),
+            metric: 1,
+        };
+        let check = |luid| super::checked_network_snapshot(adapters.clone(), vec![route(2), route(luid)], &[1]);
+        assert_eq!(check(1).unwrap().snapshot.routes, [route(2)]);
+        assert!(!check(1).unwrap().incomplete);
+        for luid in [0, 3] {
+            let partial = check(luid).unwrap();
+            assert!(partial.incomplete);
+            assert_eq!(partial.snapshot.routes, [route(2)]);
+        }
+        assert!(super::checked_network_snapshot(adapters.clone(), vec![], &[]).is_err());
+        let offline = vec![AdapterInfo { oper_up: false, ..adapters[0].clone() }];
+        assert!(!super::checked_network_snapshot(offline, vec![], &[]).unwrap().incomplete);
+        assert!(super::checked_network_snapshot(vec![], vec![], &[]).is_err());
+    }
 
     #[cfg(windows)]
     #[test]

@@ -307,6 +307,10 @@ test('Finding 10: Home deduplicates global conflict banner and translates backen
     'Corporate VPN (GlobalProtect) is taking over all traffic. Please disconnect it first.',
   );
   assert.equal(
+    trBackendText('其他程序正在接管系统代理，请先关闭', 'en'),
+    'Another app is taking over the system proxy. Please close it first.',
+  );
+  assert.equal(
     trBackendText('Clash（127.0.0.1:7890）正在接管系统代理，请先关闭', 'en'),
     'Clash (127.0.0.1:7890) is taking over the system proxy. Please close it first.',
   );

@@ -93,6 +93,10 @@ const ERRORS: &[ErrorSpec] = &[
         code: "SYSPROXY_FAILED", msg: "没能设置 Windows 系统代理，已停止连接。可以改用「虚拟网卡」模式"
     },
     ErrorSpec {
+        code: "NETWORK_CHECK_FAILED",
+        msg: "无法确认网卡、路由或系统代理状态，请等网络稳定后重试",
+    },
+    ErrorSpec {
         code: "CONFLICT_TUN_ADAPTER",
         msg: "检测到其他代理软件的虚拟网卡正在运行，直接连接会导致双网卡套娃和严重高延迟。请先关闭或断开其他代理客户端后再连接。",
     },
@@ -384,6 +388,9 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     }
     if l.contains("内核版本设置无效") || l.contains("bad coreversion") {
         return "SETTINGS_CORRUPT";
+    }
+    if l.starts_with("network check:") {
+        return "NETWORK_CHECK_FAILED";
     }
     if l.contains("conflict: tun:") {
         return "CONFLICT_TUN_ADAPTER";

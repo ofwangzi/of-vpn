@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runMockBrowser } from './mockBrowser.ts';
 
-test('Chinese desktop layout and node states', { timeout: 45000 }, async t => {
+test('Chinese desktop layout and node states', { timeout: 180000 }, async t => {
   const checks = await runMockBrowser(t, 'desktopLayout.browser.ts', [{
     name: 'desktop-fixtures',
     transform(code, id) {

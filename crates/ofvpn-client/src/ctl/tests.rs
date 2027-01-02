@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod clash_groups;
 mod e2e_060;
 mod import_tray_regression;
+mod netguard_lifecycle;
 
 #[derive(Default)]
 struct Sink {
@@ -4014,18 +4015,19 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     sink.toasts.lock().unwrap().clear();
     ctl.connect();
     wait_for("external proxy conflict returns conn to off and reports CONFLICT_EXTERNAL_PROXY", || {
-        ctl.state().conn == "off"
-            && sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY"))
+        ctl.state().conn == "off" && sink.toasts.lock().unwrap().iter().any(|t| t.title.contains("正在接管系统代理"))
     });
     assert_eq!(svc.started.lock().unwrap().len(), 0);
 
-    // 3. 切为系统代理模式（Mode::Proxy）时不受纯 TUN 的外部代理预检拦截，可正常推进到服务校验
+    // 3. 系统代理模式同样必须拒绝接管外部代理。
     let proxy_port = free_port();
     ctl.set_settings(&json!({ "traffic": { "mode": "proxy", "proxyPort": proxy_port } })).unwrap();
     sink.toasts.lock().unwrap().clear();
     ctl.connect();
-    wait_for("proxy mode reaches fake service validation", || !svc.started.lock().unwrap().is_empty());
-    assert!(!sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY")));
+    wait_for("proxy mode refuses external proxy", || {
+        ctl.state().conn == "off" && sink.toasts.lock().unwrap().iter().any(|t| t.title.contains("正在接管系统代理"))
+    });
+    assert!(svc.started.lock().unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -6298,8 +6300,8 @@ fn netguard_public_office_routes_and_dns_reach_the_audited_config() {
 fn netguard_start_rechecks_all_modes_and_publishes_late_conflicts_before_proxy_apply() {
     use ofvpn_core::netguard::SystemProxyInfo;
     for mode in [Mode::Proxy, Mode::Tun, Mode::Both] {
-        // Report 1 is preflight, 2 follows pins, 3 follows service setup, 4 precedes proxy apply.
-        for hit in 2..=if mode.system_proxy() { 4 } else { 3 } {
+        // Report 1 is preflight, 2 follows pins, 3 follows service setup, 4 follows listener readiness.
+        for hit in 2..=4 {
             let d = tmp(&format!("late-conflict-{mode:?}-{hit}"));
             let (mut ctl, sink, _) = mk(&d);
             let svc = Arc::new(RunningSvc::new(&d));
@@ -6411,9 +6413,12 @@ fn netguard_scheduler_adopts_the_background_tun_before_the_first_patrol() {
     let snapshot = own.clone();
     ctl.set_netguard_probe(move || snapshot.clone());
     let traffic = ctl.lock().settings.traffic.clone();
-    assert!(ctl.network_report(&traffic).conflict.is_some(), "an alias and address alone do not prove ownership");
+    assert!(
+        ctl.network_report(&traffic, false).unwrap().conflict.is_some(),
+        "an alias and address alone do not prove ownership"
+    );
     *svc.status.lock().unwrap() = CoreStatus { wanted: true, running: true, protected: true, ..Default::default() };
-    assert!(ctl.network_report(&traffic).conflict.is_none());
+    assert!(ctl.network_report(&traffic, false).unwrap().conflict.is_none());
     let (sent, received) = std::sync::mpsc::channel();
     let inner = ctl.inner.clone();
     ctl.set_netguard_probe(move || {
@@ -6436,7 +6441,7 @@ fn netguard_adoption_leaves_a_replacement_system_proxy_alone() {
     let (mut ctl, _, _) = mk(&d);
     let svc = Arc::new(RunningSvc::new(&d));
     *svc.status.lock().unwrap() = CoreStatus { wanted: true, running: true, ..Default::default() };
-    ctl.backend = svc;
+    ctl.backend = svc.clone();
     {
         let mut g = ctl.lock();
         g.settings.traffic.mode = Mode::Proxy;
@@ -6450,8 +6455,9 @@ fn netguard_adoption_leaves_a_replacement_system_proxy_alone() {
         ..Default::default()
     });
     ctl.adopt_running_core();
-    assert_eq!(sys.read().unwrap(), original);
-    assert!(ctl.check_live_netguard());
+    // The adoption check itself stops the unsafe core, before the first patrol.
+    assert!(!svc.status.lock().unwrap().running);
+    assert!(ctl.state().conflict.is_some());
     assert_eq!(sys.read().unwrap(), original);
     assert_eq!(ctl.state().conn, "off");
 }
@@ -6646,12 +6652,16 @@ fn netguard_proxy_mode_detects_external_sysproxy_conflict() {
     assert_eq!(conflict.program, "Clash");
     assert_eq!(conflict.detail, "127.0.0.1:7890");
 
-    // 清除外部冲突（或指向本客户端自身代理端口）后，Proxy 模式可正常连接，且自身端口不被误报。
+    // 预配置端口不是所有权证明，连接成功后才可豁免已应用的代理。
     *snap.lock().unwrap() = NetworkSnapshot {
         system_proxy: Some(SystemProxyInfo { enabled: true, server: format!("127.0.0.1:{proxy_port}") }),
         ..Default::default()
     };
     sink.toasts.lock().unwrap().clear();
+    ctl.connect();
+    wait_for("matching port without ownership refused", || ctl.state().conn == "off");
+    assert!(svc.started.lock().unwrap().is_empty());
+    *snap.lock().unwrap() = NetworkSnapshot::default();
     ctl.connect();
     wait_for("proxy mode connects when sysproxy is ours", || ctl.state().conn == "on");
     assert_eq!(ctl.state().applied_mode.as_deref(), Some("proxy"));

@@ -725,22 +725,59 @@ pub(super) fn restore_after_failed_exit(ctl: &Ctl) {
 ///
 /// 调用方必须持有 `connection_ops` 且未持有 `inner`。
 pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, reason: &str, is_conflict: bool) {
-    let had_tun = ctl.lock().applied.as_ref().is_some_and(|a| a.mode.tun());
-    // CRITICAL: 必须先启用未连接 NRPT DNS 阻断，再撤掉隧道。
-    apply_nrpt_block(ctl);
-    let stopped = super::confirmed_stopped(ctl.backend.call(&Request::Stop));
+    let epoch = ctl.lock().gen;
+    stop_unsafe_core(ctl, epoch, reason, is_conflict);
+}
+
+/// Caller holds connection_ops. Invalidate all running monitors before blocking on the service.
+/// A failed Stop is retried by the network scheduler, even if the original conflict disappears.
+pub(super) fn stop_unsafe_core(ctl: &Ctl, epoch: u64, reason: &str, is_conflict: bool) {
+    resolve_unsafe_stop(ctl, epoch, reason, is_conflict, None);
+}
+
+/// Start may already have armed the DNS fallback and issued Stop. Consume that
+/// reply exactly once, even when the service is no longer reachable.
+pub(super) fn resolve_unsafe_stop(ctl: &Ctl, epoch: u64, reason: &str, is_conflict: bool, prior_stop: Option<bool>) {
+    let (generation, retry, ai_enabled, had_tun) = {
+        let mut g = ctl.lock();
+        if g.gen != epoch || g.conn == "off" {
+            return;
+        }
+        let retry = g.pending_stop.is_some();
+        if !retry {
+            g.gen += 1;
+            g.reset_group_runtime();
+            if prior_stop != Some(true) {
+                g.pending_stop = Some((reason.to_owned(), is_conflict));
+                g.conn = "down".into();
+                g.conn_stage = "正在断开".into();
+            }
+            g.reapply_pending = None;
+            g.pending_reload = false;
+            g.deferred_reload_probe_errs = 0;
+        }
+        (g.gen, retry, g.settings.ai_guard.enabled, g.applied.as_ref().is_some_and(|a| a.mode.tun()))
+    };
+    if !retry && prior_stop.is_none() {
+        ctl.emit();
+    }
+    let stopped = prior_stop.unwrap_or_else(|| ctl.stop_core_with_dns_block());
     if stopped {
         ctl.restore_system_proxy();
     }
     {
         let mut g = ctl.lock();
-        g.reapply_pending = None;
-        g.pending_reload = false;
-        g.deferred_reload_probe_errs = 0;
-        g.gen += 1;
-        g.reset_group_runtime();
-        g.conn = if stopped { "off" } else { "down" }.into();
-        g.conn_stage = String::new();
+        if g.gen != generation {
+            return;
+        }
+        if stopped {
+            g.conn = "off".into();
+            g.conn_stage.clear();
+            g.pending_stop = None;
+            g.applied = None;
+            g.proxy_recovery = super::ProxyRecovery::None;
+            g.applied_corp_vpns = None;
+        }
         g.since = None;
         g.active = None;
         g.exit_ip = None;
@@ -749,7 +786,6 @@ pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, reason: &str, is_conflict: bool
         ctl.ai_guard_wake.notify_all();
         g.running_profile = None;
         g.clash = None;
-        g.applied = None;
         g.applied_fingerprint = None;
         g.applied_reload_safety = None;
         g.applied_probe_port = None;
@@ -770,8 +806,21 @@ pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, reason: &str, is_conflict: bool
         };
         g.ai_guard.reason = (conflict || !stopped).then(|| reason.to_owned());
     }
-    ctl.toast("已断开连接以保持 AI 防泄露阻断", Some(reason.to_owned()), "warn");
-    ctl.emit();
+    if stopped {
+        ctl.save_stats();
+        if is_conflict {
+            ctl.toast("检测到外部接管，已自动断开保护", Some(reason.to_owned()), "bad");
+        } else if ai_enabled {
+            ctl.toast("已断开连接以保持 AI 防泄露阻断", Some(reason.to_owned()), "warn");
+        } else {
+            ctl.toast(reason, None, "bad");
+        }
+    } else if !retry {
+        ctl.toast("没能确认连接已断开", Some("后台服务尚未确认停止，将自动重试。".into()), "bad");
+    }
+    if stopped || !retry {
+        ctl.emit();
+    }
 }
 
 /// 在 `reset_config` 或 `import_backup` 整份替换 `Settings` 后，同步协调 `g.ai_guard` 运行态、
@@ -1180,7 +1229,11 @@ fn reload_for_state(
     let _op_guard = (!holds_connection_ops).then(|| ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner()));
     let cfg_for_fallback = {
         let mut g = ctl.lock();
-        if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.settings.ai_guard.enabled {
+        if g.gen != epoch
+            || g.pending_stop.is_some()
+            || !matches!(g.conn.as_str(), "on" | "down")
+            || !g.settings.ai_guard.enabled
+        {
             return Err("cancelled".into());
         }
         // Prevent TOCTOU: if the user switched `pinned_node_id` concurrently while `verify_once`
@@ -1199,6 +1252,8 @@ fn reload_for_state(
         g.settings.ai_guard.clone()
     };
     if let Err(e) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false, Some(target_state)) {
+        // A Stop during promotion already retired the epoch and published the
+        // cleanup state. Only a failure before that point can mark the line down.
         if target_state == AiGuardState::Protected {
             let mut g = ctl.lock();
             if g.gen == epoch && g.settings.ai_guard.enabled {
@@ -2402,7 +2457,29 @@ mod tests {
         });
         let events = backend.events.lock().unwrap();
         assert!(events.iter().any(|e| matches!(e, OpEvent::SetAiDnsBlock(_))));
-        assert!(!events.iter().any(|e| matches!(e, OpEvent::ClearAiDnsBlock | OpEvent::Start { .. })));
+        assert!(!events.iter().any(|e| matches!(e, OpEvent::ClearAiDnsBlock | OpEvent::Start { .. } | OpEvent::Stop)));
+    }
+
+    #[test]
+    fn persistent_probe_failures_in_protected_pause_block_dns_before_stopping() {
+        let (mut ctl, _, backend) = make_ctl(&tmp_dir("netguard-pause-outage"));
+        {
+            let mut g = ctl.lock();
+            g.settings.ai_guard.enabled = true;
+            g.conn = "down".into();
+            g.applied = Some(g.settings.traffic.clone());
+        }
+        *backend.status.lock().unwrap() = CoreStatus { wanted: true, protected: true, ..Default::default() };
+        ctl.netguard_probe = Some(Arc::new(|| Err("IP Helper unavailable".into())));
+        for _ in 1..crate::ctl::LIVE_CHECK_FAILURE_LIMIT {
+            assert!(ctl.check_live_netguard());
+        }
+        assert!(backend.status.lock().unwrap().protected);
+        assert!(backend.events.lock().unwrap().is_empty());
+        assert!(ctl.check_live_netguard());
+        assert_eq!(ctl.state().conn, "off");
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        assert!(matches!(backend.events.lock().unwrap().as_slice(), [OpEvent::SetAiDnsBlock(_), OpEvent::Stop]));
     }
 
     #[test]
@@ -5084,6 +5161,61 @@ mod tests {
         (ctl, sink, backend)
     }
 
+    fn assert_promotion_stop(fail_stop: bool) {
+        let (mut ctl, _, backend) = make_recovery_ctl(&tmp_dir("promotion-stop"));
+        let epoch = {
+            let mut g = ctl.lock();
+            g.conn = "on".into();
+            g.gen
+        };
+        reload_for_state(&ctl, epoch, AiGuardState::Checking, None, false).unwrap();
+        backend.events.lock().unwrap().clear();
+        backend.fail_stop.store(fail_stop, Ordering::SeqCst);
+        let service = backend.clone();
+        ctl.netguard_probe = Some(Arc::new(move || {
+            if service.started_configs.lock().unwrap().len() == 2 {
+                Err("post-start network unavailable".into())
+            } else {
+                Ok(Default::default())
+            }
+        }));
+        let epoch = ctl.lock().gen;
+        let result = reload_for_state(&ctl, epoch, AiGuardState::Protected, Some("US-LA-01"), false);
+        assert!(result.unwrap_err().starts_with("network check: after start:"));
+        assert!(matches!(
+            backend.events.lock().unwrap().as_slice(),
+            [OpEvent::Start { ai_protected_outbound: Some(_), .. }, OpEvent::SetAiDnsBlock(_), OpEvent::Stop]
+        ));
+        if fail_stop {
+            assert!(backend.status.lock().unwrap().running);
+            assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
+            assert_eq!(ctl.state().conn, "down");
+            assert!(ctl.lock().pending_stop.is_some());
+            assert_eq!(ctl.ai_guard_status().state, AiGuardState::LineDropped);
+
+            backend.fail_stop.store(false, Ordering::SeqCst);
+            backend.events.lock().unwrap().clear();
+            ctl.set_netguard_probe(NetworkSnapshot::default);
+            assert!(ctl.check_live_netguard());
+            assert!(matches!(backend.events.lock().unwrap().as_slice(), [OpEvent::SetAiDnsBlock(_), OpEvent::Stop]));
+        }
+        assert!(!backend.status.lock().unwrap().running);
+        assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
+        assert_eq!(ctl.state().conn, "off");
+        assert!(ctl.lock().pending_stop.is_none());
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+    }
+
+    #[test]
+    fn ai_guard_promotion_retries_unconfirmed_stop() {
+        assert_promotion_stop(true);
+    }
+
+    #[test]
+    fn ai_guard_promotion_retains_confirmed_stop() {
+        assert_promotion_stop(false);
+    }
+
     #[test]
     fn verified_recovery_releases_only_the_pending_fallback() {
         for recover_after_promotion in [false, true] {
@@ -5166,7 +5298,12 @@ mod tests {
                 ctl.lock().applied_fingerprint = None;
                 backend.unprotected_start.store(true, Ordering::SeqCst);
             }
-            ctl.start_core(epoch).unwrap();
+            let result = ctl.start_core(epoch);
+            if reuse {
+                assert!(result.unwrap_err().starts_with("conflict: sysproxy:"));
+            } else {
+                result.unwrap();
+            }
             assert_eq!(ctl.lock().gen == epoch, reuse);
             assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
             finish_recovery(op, recovery);
