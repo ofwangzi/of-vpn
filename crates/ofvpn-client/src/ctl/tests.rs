@@ -1,6 +1,7 @@
 use super::*;
 use crate::sysproxy::ProxyBackend as _;
 use ofvpn_core::secrets::FileStore;
+use ofvpn_core::test_fixtures::fx;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod clash_groups;
@@ -1298,12 +1299,11 @@ fn U() -> &'static str {
 }
 
 fn links() -> String {
-    String::from(
-        "trojan://fakepw@t.example.com:443?sni=t.example.com#东京 01\n\
-         trojan://fakepw@t2.example.com:443?allowInsecure=1#香港 02\n\
-         hysteria2://fakepw@hy.example.com:443?sni=hy.example.com#新加坡 03\n\
-         wireguard://x@203.0.113.9:51820#WG",
-    )
+    fx("trojan://[[fake:shared]]@t.example.com:443?sni=t.example.com#东京 01\n\
+         trojan://[[fake:shared]]@t2.example.com:443?allowInsecure=1#香港 02\n\
+         hysteria2://[[fake:shared]]@hy.example.com:443?sni=hy.example.com#新加坡 03\n\
+         wireguard://x@203.0.113.9:51820#WG")
+    .to_owned()
 }
 
 #[allow(non_snake_case)]
@@ -1393,7 +1393,7 @@ fn preview_and_import_third_party() {
     ctl.select_node(Some(bad)).unwrap();
     // persisted, secrets not in settings.json
     let raw = std::fs::read_to_string(d.join("cfg/settings.json")).unwrap();
-    assert!(!raw.contains("fakepw") && !raw.contains("trojan://"));
+    assert!(!raw.contains(fx("[[fake:shared]]")) && !raw.contains("trojan://"));
     // reload from cache
     let (ctl2, _, _) = mk(&d);
     assert_eq!(ctl2.state().nodes.len(), st.nodes.len());
@@ -2905,7 +2905,7 @@ fn a_backup_restores_the_setup_and_says_what_it_could_not() {
     assert!(full.encrypted);
     let text = std::fs::read_to_string(&full.path).unwrap();
     assert!(backup::Backup::is_encrypted(&text));
-    assert!(!text.contains("SECRETTOKEN") && !text.contains("trojan://fakepw@t.example.com"));
+    assert!(!text.contains("SECRETTOKEN") && !text.contains(fx("[[fake:shared]]")));
 
     // restore into a fresh install: missing/wrong passphrase must fail without mutating state
     let d2 = tmp("backup-restore");
@@ -3001,7 +3001,7 @@ fn source_edit_rolls_back_both_stores_and_clash_groups_on_write_failure() {
     let (small, big) = (FaultStore::default(), FaultStore::default());
     ctl.secrets = Arc::new(Secrets { small: Box::new(small.clone()), big: Box::new(big.clone()) });
     ctl.set_sub_fetcher(Arc::new(|url, _| {
-        let body = if url.expose().ends_with("/old") { clash_groups::CLASH.to_owned() } else { links() };
+        let body = if url.expose().ends_with("/old") { clash_groups::clash_fixture().to_owned() } else { links() };
         Ok(subscription::Fetched { body, userinfo: None })
     }));
     ctl.import("https://example.com/old", false, None).unwrap();
@@ -3151,7 +3151,7 @@ fn failed_subscription_import_keeps_no_partial_source_or_routing() {
         let (small, big) = (FaultStore::default(), FaultStore::default());
         ctl.secrets = Arc::new(Secrets { small: Box::new(small.clone()), big: Box::new(big.clone()) });
         ctl.set_sub_fetcher(Arc::new(|_, _| {
-            Ok(subscription::Fetched { body: clash_groups::CLASH.into(), userinfo: None })
+            Ok(subscription::Fetched { body: clash_groups::clash_fixture().into(), userinfo: None })
         }));
         let before = ctl.lock().settings.clone();
         let file = dir.join("cfg/settings.json");
@@ -3186,7 +3186,7 @@ fn failed_subscription_removals_keep_data_and_routing() {
         let ids = ["first", "second"];
         for id in ids {
             small.set(&key_url(id), &Secret::new("https://example.com/list")).unwrap();
-            big.set(&key_body(id), &Secret::new(clash_groups::CLASH)).unwrap();
+            big.set(&key_body(id), &Secret::new(clash_groups::clash_fixture())).unwrap();
             let mut g = ctl.lock();
             g.settings.upsert_source(SourceMeta {
                 id: id.into(),
@@ -3196,7 +3196,7 @@ fn failed_subscription_removals_keep_data_and_routing() {
                 ..Default::default()
             });
             g.masked.insert(id.into(), "hidden".into());
-            g.install_subscription(id, subscription::parse_any(clash_groups::CLASH).unwrap().1);
+            g.install_subscription(id, subscription::parse_any(clash_groups::clash_fixture()).unwrap().1);
         }
         let first = ctl.lock().parsed[ids[0]][0].name.clone();
         ctl.lock().settings.favorite_nodes.push(first);
@@ -3218,7 +3218,7 @@ fn failed_subscription_removals_keep_data_and_routing() {
         assert!(ctl.lock().settings == before, "settings changed on {failure} failure");
         for id in ids {
             assert!(small.get(&key_url(id)).unwrap().unwrap().expose() == "https://example.com/list");
-            assert!(big.get(&key_body(id)).unwrap().unwrap().expose() == clash_groups::CLASH);
+            assert!(big.get(&key_body(id)).unwrap().unwrap().expose() == clash_groups::clash_fixture());
             assert_eq!(ctl.lock().parsed[id].len(), 3);
             assert_eq!(ctl.lock().masked[id], "hidden");
         }
@@ -5558,7 +5558,7 @@ fn redact_diagnostic_text_hides_basic_auth_api_keys_and_extra_tunnel_uris() {
 
 fn manual_fixture(name: &str) -> Value {
     json!({"name": name, "server": "192.0.2.4", "port":443,
-           "kind":{"protocol":"shadowsocks","method":"aes-256-gcm","password":"x".repeat(8)}})
+           "kind":{"protocol":"shadowsocks","method":"aes-256-gcm","password":fx("[[fake:random]]")}})
 }
 
 #[test]
@@ -5643,7 +5643,7 @@ fn manual_edit_persists_fallback_for_a_skipped_optimized_copy() {
 fn manual_edit_persists_fallback_when_the_selected_node_becomes_skipped() {
     let dir = tmp("manual-skipped-selection");
     let (ctl, _, _) = mk(&dir);
-    let link = "trojan://example-password@192.0.2.1:443#Tokyo";
+    let link = fx("trojan://[[fake:random]]@192.0.2.1:443#Tokyo");
     let tag = ctl.add_manual_node(Some(link.into()), None).unwrap();
     ctl.add_manual_node(None, Some(manual_fixture("Spare"))).unwrap();
     ctl.select_node(Some(tag.clone())).unwrap();
@@ -5661,7 +5661,7 @@ fn manual_edit_persists_fallback_when_the_selected_node_becomes_skipped() {
 fn manual_share_link_trims_clipboard_bom() {
     let dir = tmp("manual-bom");
     let (ctl, _, _) = mk(&dir);
-    let link = " \u{feff} trojan://example-password@192.0.2.1:443#Tokyo\u{feff} ";
+    let link = fx(" \u{feff} trojan://[[fake:random]]@192.0.2.1:443#Tokyo\u{feff} ");
     assert_eq!(ctl.add_manual_node(Some(link.into()), None).unwrap(), "Tokyo");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -5670,7 +5670,7 @@ fn manual_share_link_trims_clipboard_bom() {
 fn manual_unnamed_ipv6_nodes_use_bracketed_endpoints() {
     let dir = tmp("manual-ipv6");
     let (ctl, _, _) = mk(&dir);
-    let link = "trojan://example-password@[2001:db8::1]:443";
+    let link = fx("trojan://[[fake:random]]@[2001:db8::1]:443");
     let tag = ctl.add_manual_node(Some(link.into()), None).unwrap();
     assert_eq!(tag, "[2001:db8::1]:443");
     let mut form = manual_fixture("");
@@ -7808,7 +7808,7 @@ fn inline_source_edits_preserve_bom_and_ignore_cached_urls() {
         assert!(ctl.secrets.big.get(&key_body(id)).unwrap().unwrap().expose() == YAML().trim());
     }
 
-    let yaml = format!("\u{0085}\u{feff}{}", clash_groups::CLASH);
+    let yaml = format!("\u{0085}\u{feff}{}", clash_groups::clash_fixture());
     ctl.set_source(id, &json!({ "body": yaml })).unwrap();
     assert_eq!(ctl.state().sources[0].origin, "inline");
     assert!(ctl.secrets.small.get(&key_url(id)).unwrap().is_none());
@@ -7892,7 +7892,7 @@ fn inline_only_import_never_fetches_urls_even_with_unicode_whitespace() {
 fn source_edit_persists_selection_fallback_across_restart() {
     let dir = tmp("edit-selection");
     let (ctl, _, _) = mk(&dir);
-    let line = "trojan://example-password@192.0.2.1:443#東京";
+    let line = fx("trojan://[[fake:random]]@192.0.2.1:443#東京");
     ctl.import(line, false, None).unwrap();
     let id = ctl.state().sources[0].id.clone();
     ctl.select_node(Some("東京".into())).unwrap();
@@ -7907,7 +7907,7 @@ fn source_edit_persists_selection_fallback_across_restart() {
 fn removing_last_subscription_forgets_its_selected_node() {
     let dir = tmp("remove-selection");
     let (ctl, _, _) = mk(&dir);
-    ctl.import("trojan://example-password@192.0.2.1:443#東京", false, None).unwrap();
+    ctl.import(fx("trojan://[[fake:random]]@192.0.2.1:443#東京"), false, None).unwrap();
     let id = ctl.state().sources[0].id.clone();
     ctl.select_node(Some("東京".into())).unwrap();
     ctl.remove_source(&id).unwrap();
@@ -7921,16 +7921,16 @@ fn removing_last_subscription_forgets_its_selected_node() {
 fn removing_last_enabled_source_does_not_select_a_future_namesake() {
     let dir = tmp("remove-enabled-selection");
     let (ctl, _, _) = mk(&dir);
-    ctl.import("trojan://example-password@192.0.2.1:443#Spare", false, None).unwrap();
+    ctl.import(fx("trojan://[[fake:random]]@192.0.2.1:443#Spare"), false, None).unwrap();
     let spare = ctl.state().sources[0].id.clone();
     ctl.set_source(&spare, &json!({"enabled": false})).unwrap();
-    ctl.import("trojan://example-password@192.0.2.2:443#Tokyo", false, None).unwrap();
+    ctl.import(fx("trojan://[[fake:random]]@192.0.2.2:443#Tokyo"), false, None).unwrap();
     let active = ctl.state().nodes[0].source_id.clone();
     ctl.select_node(Some("Tokyo".into())).unwrap();
     ctl.remove_source(&active).unwrap();
 
     let (reopened, _, _) = mk(&dir);
-    reopened.import("trojan://example-password@192.0.2.3:443#Tokyo", false, None).unwrap();
+    reopened.import(fx("trojan://[[fake:random]]@192.0.2.3:443#Tokyo"), false, None).unwrap();
     assert_eq!(reopened.state().selected, None);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -8035,6 +8035,124 @@ fn backup_restore_waits_for_the_selected_url_source_only() {
     reopened.import_backup(&text, Some(&pass)).unwrap();
     reopened.set_source(&feed, &json!({"enabled": false})).unwrap();
     assert_persisted_selection(&reopened, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_optimized_collision_follows_the_copy_in_either_refresh_order() {
+    let dir = tmp("restore-copy-collision");
+    let base = selection_link("Line", false);
+    let literal = selection_link("Line-优选1", false);
+    let serve_both = |ctl: &mut Ctl| {
+        let (a, b) = (base.clone(), literal.clone());
+        ctl.set_sub_fetcher(Arc::new(move |url, _| {
+            let body = if url.expose().ends_with("/a") { a.clone() } else { b.clone() };
+            Ok(subscription::Fetched { body, userinfo: None })
+        }));
+    };
+    let (mut source, _, _) = mk(&dir.join("source"));
+    serve_both(&mut source);
+    source.import("https://feed.example.org/a", false, None).unwrap();
+    source.import("https://feed.example.org/b", false, None).unwrap();
+    let feeds = source.state().sources;
+    let (owner, other) = (&feeds[0].id, &feeds[1].id);
+    source.lock().settings.cf_ips.push(CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None });
+    let tag = "Line-优选1 (2)";
+    source.select_node(Some(tag.into())).unwrap();
+    let pass = hex::encode(rand::random::<[u8; 16]>());
+    let export = source.export_backup(true, Some(&pass)).unwrap();
+    let text = std::fs::read_to_string(export.path).unwrap();
+
+    for order in ["all", "owner-first", "other-first"] {
+        let path = dir.join(order);
+        let (mut ctl, _, _) = mk(&path);
+        ctl.import_backup(&text, Some(&pass)).unwrap();
+        assert_pending_sources(&ctl, &[owner]);
+        assert!(ctl.state().settings.get("pendingOptimizedSelection").is_none());
+        serve_both(&mut ctl);
+        if order == "all" {
+            ctl.refresh(None).unwrap();
+        } else {
+            let (first, second) = if order == "owner-first" { (owner, other) } else { (other, owner) };
+            ctl.refresh(Some(first.clone())).unwrap();
+            if first == owner {
+                assert_persisted_selection(&ctl, Some("Line-优选1"));
+                assert_pending_sources(&ctl, &[]);
+            } else {
+                assert_persisted_selection(&ctl, Some(tag));
+                assert_pending_sources(&ctl, &[owner]);
+            }
+            (ctl, _, _) = mk(&path);
+            serve_both(&mut ctl);
+            ctl.refresh(Some(second.clone())).unwrap();
+        }
+        assert_persisted_selection(&ctl, Some(tag));
+        assert_pending_sources(&ctl, &[]);
+        assert!(ctl.lock().settings.pending_optimized_selection.is_none());
+        let (reopened, _, _) = mk(&path);
+        assert_persisted_selection(&reopened, Some(tag));
+        let copy = reopened.state().nodes.into_iter().find(|n| n.id == tag).unwrap();
+        assert_eq!(&copy.source_id, owner);
+        assert_eq!(copy.optimized_base.as_deref(), Some("Line"));
+        assert_eq!(copy.optimized_index, Some(1));
+        reopened.remove_source(other).unwrap();
+        assert_persisted_selection(&reopened, Some("Line-优选1"));
+    }
+    // The owning feed now contains only a literal with the saved copy's name.
+    // It must not inherit the choice when the original base has disappeared.
+    let (mut changed, _, _) = mk(&dir.join("changed"));
+    changed.import_backup(&text, Some(&pass)).unwrap();
+    serve_selection(&mut changed, selection_link(tag, false));
+    changed.refresh(Some(owner.clone())).unwrap();
+    assert_persisted_selection(&changed, None);
+    assert_pending_sources(&changed, &[]);
+    assert!(changed.lock().settings.pending_optimized_selection.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_legacy_optimized_collision_waits_for_the_remaining_literal() {
+    let dir = tmp("restore-legacy-copy");
+    let tag = "Line-优选1 (2)";
+    for known_owner in [false, true] {
+        let settings = Settings {
+            selected: Some(tag.into()),
+            sources: ["a", "b"].map(|id| SourceMeta { id: id.into(), ..Default::default() }).into(),
+            pending_selection_sources: if known_owner { vec!["a".into()] } else { vec![] },
+            cf_ips: vec![CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None }],
+            ..Default::default()
+        };
+        let mut data = backup::BackupSecrets::default();
+        for id in ["a", "b"] {
+            data.urls.insert(id.into(), format!("https://feed.example.org/{id}"));
+        }
+        let text = backup::Backup::new(settings, data).to_json();
+        for (literal, expected) in [("Line-优选1", Some(tag)), ("Unrelated", None)] {
+            let (mut ctl, _, _) = mk(&dir);
+            ctl.import_backup(&text, None).unwrap();
+            serve_selection(&mut ctl, selection_link("Line", false));
+            ctl.refresh(Some("a".into())).unwrap();
+            assert_persisted_selection(&ctl, Some(tag));
+            assert!(ctl.lock().settings.effective_selection().is_none());
+            let (mut reopened, _, _) = mk(&dir);
+            serve_selection(&mut reopened, selection_link(literal, false));
+            reopened.refresh(Some("b".into())).unwrap();
+            assert_persisted_selection(&reopened, expected);
+            assert_pending_sources(&reopened, &[]);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn manual_literal_insertion_preserves_the_selected_optimized_copy() {
+    let dir = tmp("manual-copy-insert");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(&selection_link("Line", false), false, None).unwrap();
+    ctl.lock().settings.cf_ips.push(CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None });
+    ctl.select_node(Some("Line-优选1".into())).unwrap();
+    ctl.add_manual_node(Some(selection_link("Line-优选1", false)), None).unwrap();
+    assert_persisted_selection(&ctl, Some("Line-优选1 (2)"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -8315,6 +8433,79 @@ fn backup_restore_pending_choice_does_not_override_startup_reconnect() {
 }
 
 #[test]
+fn startup_refresh_after_validation_keeps_the_resolved_choice_on_success_and_failure() {
+    for succeeds in [true, false] {
+        let dir = tmp("startup-refresh-after-validation");
+        let ctl = restore_url_selection(&dir, "Pending", false);
+        ctl.import(&selection_link("Last", false), false, None).unwrap();
+        {
+            let mut g = ctl.lock();
+            g.settings.autostart = true;
+            g.settings.auto_connect_on_start = true;
+            g.settings.last_connected_line = Some("Last".into());
+        }
+        ctl.save_settings();
+        let (mut ctl, sink, failing) = mk(&dir);
+        let running = Arc::new(RunningSvc::new(&dir));
+        if succeeds {
+            ctl.backend = running.clone();
+        }
+        serve_selection(&mut ctl, selection_link("Pending", false));
+        // The first point at which refresh can acquire the lock after target
+        // validation. Dispatch has not yet started the connection worker.
+        let attempt = ctl.begin_startup_connect().unwrap().unwrap();
+        ctl.refresh(Some("feed".into())).unwrap();
+        assert_pending_sources(&ctl, &[]);
+        if !succeeds {
+            ctl.set_source("feed", &json!({"name": "Renamed"})).unwrap();
+        }
+        assert_persisted_selection(&ctl, Some("Pending"));
+        assert_eq!(ctl.build_config("127.0.0.1:9090").unwrap().selected.as_deref(), Some("Last"));
+        ctl.run_connect(attempt);
+        let started = if succeeds {
+            wait_for("successful startup", || ctl.lock().conn == "on");
+            ctl.disconnect();
+            &running.started
+        } else {
+            wait_for("startup failure", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "开机自动连接失败"));
+            &failing.started
+        };
+        let started = started.lock().unwrap();
+        let proxy = started[0]["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "proxy").unwrap();
+        assert_eq!(proxy["default"], "Last");
+        assert_persisted_selection(&ctl, Some("Pending"));
+        let (reopened, _, _) = mk(&dir);
+        assert_pending_sources(&reopened, &[]);
+        assert_persisted_selection(&reopened, Some("Pending"));
+        assert_eq!(reopened.build_config("127.0.0.1:9090").unwrap().selected.as_deref(), Some("Pending"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn startup_only_commits_an_ordinary_history_choice_after_success() {
+    let dir = tmp("startup-ordinary-selection");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.backend = Arc::new(RunningSvc::new(&dir));
+    ctl.import(&selection_link("Last", false), false, None).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.autostart = true;
+        g.settings.auto_connect_on_start = true;
+        g.settings.last_connected_line = Some("Last".into());
+    }
+    ctl.save_settings();
+    let attempt = ctl.begin_startup_connect().unwrap().unwrap();
+    ctl.save_settings();
+    assert_persisted_selection(&ctl, None);
+    ctl.run_connect(attempt);
+    wait_for("successful startup", || ctl.lock().conn == "on");
+    ctl.disconnect();
+    assert_persisted_selection(&ctl, Some("Last"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn backup_restore_startup_only_prunes_invalid_tags_and_removed_or_disabled_sources() {
     for reason in ["deleted", "disabled", "missing-url", "invalid-tag", "reserved"] {
         let dir = tmp("pending-stale-on-disk");
@@ -8542,12 +8733,12 @@ fn disabled_backup_placeholder_does_not_preserve_an_unrelated_selection() {
     let backup = backup::Backup::new(settings, Default::default()).to_json();
     assert_eq!(ctl.import_backup(&backup, None).unwrap().missing_urls, 1);
     assert!(!ctl.state().sources[0].enabled);
-    ctl.import("trojan://example-password@192.0.2.1:443#Tokyo", false, None).unwrap();
+    ctl.import(fx("trojan://[[fake:random]]@192.0.2.1:443#Tokyo"), false, None).unwrap();
     let id = ctl.state().nodes[0].source_id.clone();
     ctl.select_node(Some("Tokyo".into())).unwrap();
     ctl.remove_source(&id).unwrap();
     let (reopened, _, _) = mk(&dir);
-    reopened.import("trojan://example-password@192.0.2.2:443#Tokyo", false, None).unwrap();
+    reopened.import(fx("trojan://[[fake:random]]@192.0.2.2:443#Tokyo"), false, None).unwrap();
     assert_eq!(reopened.state().selected, None);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -8556,9 +8747,9 @@ fn disabled_backup_placeholder_does_not_preserve_an_unrelated_selection() {
 fn applying_a_profile_does_not_reselect_a_now_skipped_node() {
     let dir = tmp("profile-skipped-selection");
     let (ctl, _, _) = mk(&dir);
-    let body = r#"proxies:
-  - {name: Tokyo, type: trojan, server: 192.0.2.1, port: 443, password: example-password, skip-cert-verify: true}
-  - {name: Osaka, type: trojan, server: 192.0.2.2, port: 443, password: example-password}"#;
+    let body = fx(r#"proxies:
+  - {name: Tokyo, type: trojan, server: 192.0.2.1, port: 443, password: [[fake:random]], skip-cert-verify: true}
+  - {name: Osaka, type: trojan, server: 192.0.2.2, port: 443, password: [[fake:random]]}"#);
     ctl.import(body, false, None).unwrap();
     let id = ctl.state().sources[0].id.clone();
     ctl.set_source(&id, &json!({"allowInsecure": true})).unwrap();
@@ -8579,9 +8770,9 @@ fn applying_a_profile_does_not_reselect_a_now_skipped_node() {
 fn source_edit_falls_back_when_selected_tag_becomes_skipped() {
     let dir = tmp("skipped-selection");
     let (ctl, _, _) = mk(&dir);
-    let body = r#"proxies:
-  - {name: Tokyo, type: trojan, server: 192.0.2.1, port: 443, password: example-password, skip-cert-verify: false}
-  - {name: Osaka, type: trojan, server: 192.0.2.2, port: 443, password: example-password}"#;
+    let body = fx(r#"proxies:
+  - {name: Tokyo, type: trojan, server: 192.0.2.1, port: 443, password: [[fake:random]], skip-cert-verify: false}
+  - {name: Osaka, type: trojan, server: 192.0.2.2, port: 443, password: [[fake:random]]}"#);
     ctl.import(body, false, None).unwrap();
     let id = ctl.state().sources[0].id.clone();
     ctl.select_node(Some("Tokyo".into())).unwrap();
@@ -8598,7 +8789,7 @@ fn node_list_and_selection_skip_tags_rejected_by_sing_box() {
     let dir = tmp("skip-tags");
     let (ctl, _, _) = mk(&dir);
     let body = ["direct", "cage-test", "..", "bad%0Aname", "東京"]
-        .map(|name| format!("trojan://example-password@192.0.2.1:443#{name}"))
+        .map(|name| format!("trojan://{}@192.0.2.1:443#{name}", fx("[[fake:random]]")))
         .join("\n");
     ctl.import(&body, false, None).unwrap();
     let state = ctl.state();
@@ -8618,7 +8809,7 @@ fn cached_unusable_pin_is_retried_before_building_config() {
     let (mut ctl, _, _) = mk(&dir);
     // Simulate a saved address that today's pin filter rejects.
     ctl.set_pin_resolver(Arc::new(|_| Some("::ffff:127.0.0.1".parse().unwrap())));
-    ctl.import("trojan://example-password@node.example.test:443#Tokyo", false, None).unwrap();
+    ctl.import(fx("trojan://[[fake:random]]@node.example.test:443#Tokyo"), false, None).unwrap();
     let (mut reopened, _, _) = mk(&dir);
     reopened.set_pin_resolver(Arc::new(|_| Some("192.0.2.1".parse().unwrap())));
     reopened.ensure_pins(0).unwrap();
@@ -8677,10 +8868,10 @@ fn skipped_nodes_do_not_mask_an_unresolved_pool_or_join_dns_fallback() {
     let dir = tmp("skipped-node-pins");
     let (mut ctl, _, _) = mk(&dir);
     ctl.set_pin_resolver(Arc::new(|_| None));
-    let body = r#"proxies:
-  - {name: Ready, type: trojan, server: 192.0.2.1, port: 443, password: example-password, skip-cert-verify: true}
-  - {name: direct, type: trojan, server: skipped.example.test, port: 443, password: example-password}
-  - {name: Line, type: trojan, server: line.example.test, port: 443, password: example-password}"#;
+    let body = fx(r#"proxies:
+  - {name: Ready, type: trojan, server: 192.0.2.1, port: 443, password: [[fake:random]], skip-cert-verify: true}
+  - {name: direct, type: trojan, server: skipped.example.test, port: 443, password: [[fake:random]]}
+  - {name: Line, type: trojan, server: line.example.test, port: 443, password: [[fake:random]]}"#);
     ctl.import(body, false, None).unwrap();
     ctl.set_settings(&json!({"nodeDnsFallback": "never"})).unwrap();
     assert_eq!(ctl.ensure_pins(0), Err(nodepin::ALL_UNRESOLVED.into()));
@@ -8733,7 +8924,7 @@ fn clipboard_detects_supported_wireguard_and_mixed_case_links() {
     let private = ofvpn_core::test_fixtures::fx("[[fake:key-7]]");
     let public = ofvpn_core::test_fixtures::fx("[[fake:key-1]]");
     let wg = format!("wg://{private}@192.0.2.1:51820?pk={public}&ip=10.0.0.2#東京");
-    let lines = [wg.clone(), wg.replacen("wg:", "WireGuard:", 1), "TrOjAn://example-password@192.0.2.2:443".into()];
+    let lines = [wg.clone(), wg.replacen("wg:", "WireGuard:", 1), fx("TrOjAn://[[fake:random]]@192.0.2.2:443").into()];
     for line in &lines {
         assert!(subscription::parse_link(line).is_ok());
         assert_eq!(classify(line).map(|o| o.kind), Some("links".into()));
@@ -8765,7 +8956,7 @@ fn failed_repeat_preview_cannot_leave_an_old_body_for_import() {
     let (mut ctl, _, _) = mk(&dir);
     let url = "https://example.test/feed";
     ctl.set_sub_fetcher(Arc::new(|_, _| {
-        Ok(subscription::Fetched { body: "trojan://example-password@192.0.2.1:443#Old".into(), userinfo: None })
+        Ok(subscription::Fetched { body: fx("trojan://[[fake:random]]@192.0.2.1:443#Old").into(), userinfo: None })
     }));
     assert_eq!(ctl.preview(url, false).ok, 1);
     ctl.set_sub_fetcher(Arc::new(|_, _| Err(ofvpn_core::error::Error::Http("unavailable".into()))));
@@ -8782,7 +8973,7 @@ fn refresh_clears_expiry_when_provider_explicitly_reports_zero() {
     let serve = |ctl: &mut Ctl, info: &'static str| {
         ctl.set_sub_fetcher(Arc::new(move |_, _| {
             Ok(subscription::Fetched {
-                body: "trojan://example-password@192.0.2.1:443#Tokyo".into(),
+                body: fx("trojan://[[fake:random]]@192.0.2.1:443#Tokyo").into(),
                 userinfo: UserInfo::parse(info),
             })
         }));

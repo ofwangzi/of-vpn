@@ -309,6 +309,7 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
 mod tests {
     use super::*;
     use crate::subscription::parse_link;
+    use crate::test_fixtures::fx;
 
     #[test]
     fn incomplete_scheme_is_a_parse_error() {
@@ -458,7 +459,7 @@ mod tests {
 
     #[test]
     fn tuic_subscription_drops_unsupported_modes_and_normalizes_valid_ones() {
-        let link = format!("tuic://{}:example-password@192.0.2.1:443", U());
+        let link = format!("tuic://{}:{}@192.0.2.1:443", U(), fx("[[fake:random]]"));
         let body = format!(
             "{link}?congestion_control=unknown\n{link}?udp_relay_mode=unknown\n{link}?congestion_control=BBR&udp_relay_mode=Quic"
         );

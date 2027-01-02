@@ -861,6 +861,7 @@ mod userinfo_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::fx;
 
     #[test]
     fn malformed_lines_do_not_abort_import_or_become_protocol_labels() {
@@ -874,7 +875,7 @@ mod tests {
 
     #[test]
     fn trailing_bom_does_not_change_the_last_tag_or_break_base64() {
-        let line = "trojan://example-password@192.0.2.1:443#Tokyo";
+        let line = fx("trojan://[[fake:random]]@192.0.2.1:443#Tokyo");
         let wrapped = format!("\u{feff}{line}\u{feff} \n");
         for body in [format!("{}\u{feff}", STANDARD.encode(line)), STANDARD.encode(&wrapped), wrapped] {
             let (_, report) = parse_any(&body).unwrap();

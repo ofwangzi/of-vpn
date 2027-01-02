@@ -621,6 +621,7 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::fx;
 
     fn grouped(groups: &str) -> ParseReport {
         let body = format!(
@@ -885,7 +886,7 @@ rules:
     fn detect_clash_with_quoted_keys_and_flow_mappings() {
         use crate::subscription::{parse_any, Format};
 
-        let nodes = "[{type: trojan, name: 東京, server: test.example, port: 443, password: example-password}]";
+        let nodes = fx("[{type: trojan, name: 東京, server: test.example, port: 443, password: [[fake:random]]}]");
         for body in [
             format!("---\n'proxies': {nodes}"),
             format!("\"proxies\" : {nodes}"),
@@ -896,12 +897,13 @@ rules:
             assert_eq!(format, Format::Clash);
             assert_eq!(report.nodes[0].name, "東京");
         }
-        assert!(!looks_like_clash("trojan://example-password@test.example:443#proxies:"));
+        assert!(!looks_like_clash(fx("trojan://[[fake:random]]@test.example:443#proxies:")));
     }
 
     #[test]
     fn detect_flow_subscription_after_yaml_document_header() {
-        let flow = "{mode: rule, proxies: [{type: trojan, server: 192.0.2.1, port: 443, password: example-password}]}";
+        let flow =
+            fx("{mode: rule, proxies: [{type: trojan, server: 192.0.2.1, port: 443, password: [[fake:random]]}]}");
         for header in ["# provider export\n", "--- ", "--- # subscription\n", "%YAML 1.2\n---\n"] {
             let body = format!("{header}{flow}");
             assert_eq!(parse(&body).unwrap().nodes.len(), 1);
@@ -919,7 +921,7 @@ rules:
     #[test]
     fn tuic_clash_drops_unsupported_modes_and_normalizes_valid_ones() {
         let proxy = crate::test_fixtures::fx(
-            "type: tuic, server: 192.0.2.1, port: 443, uuid: [[fake:uuid]], password: example-password",
+            "type: tuic, server: 192.0.2.1, port: 443, uuid: [[fake:uuid]], password: [[fake:random]]",
         );
         let report = parse(&format!(
             "proxies:\n  - {{{proxy}, congestion-controller: unknown}}\n  - {{{proxy}, udp-relay-mode: unknown}}\n  - {{{proxy}, congestion-controller: NEW_RENO, udp-relay-mode: Native}}"

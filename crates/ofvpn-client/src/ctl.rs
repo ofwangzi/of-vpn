@@ -15,7 +15,8 @@ use crate::deeplink;
 use crate::nodepin;
 use crate::platform;
 use crate::settings::{
-    write_atomic, CfIp, CfLineMeas, IspSettings, Profile, Settings, SourceMeta, MAX_PROFILES, MAX_PROFILE_NAME, OWN,
+    write_atomic, CfIp, CfLineMeas, IspSettings, OptimizedSelection, Profile, Settings, SourceMeta, MAX_PROFILES,
+    MAX_PROFILE_NAME, OWN,
 };
 use crate::stats::{Failover, Stats};
 use crate::sysproxy::SysProxy;
@@ -679,6 +680,25 @@ enum SpeedtestOrigin {
     Scheduled,
 }
 
+struct StartupLine {
+    target: String,
+    previous: Option<String>,
+    had_pending_selection: bool,
+}
+
+struct ConnectAttempt {
+    retry: bool,
+    epoch: u64,
+    startup: bool,
+}
+
+struct SelectionMatch<'a> {
+    source: &'a SourceMeta,
+    tag: String,
+    eligible: bool,
+    copy: Option<OptimizedSelection>,
+}
+
 #[derive(Default)]
 struct Inner {
     settings: Settings,
@@ -686,8 +706,8 @@ struct Inner {
     parsed: BTreeMap<String, Vec<Node>>,
     masked: HashMap<String, String>,
     conn: String,
-    /// One startup attempt can use the last working line while a restored choice is unresolved.
-    startup_line: Option<String>,
+    /// Temporary config override, never part of a settings write.
+    startup_line: Option<StartupLine>,
     since: Option<u64>,
     active: Option<String>,
     exit_ip: Option<String>,
@@ -1784,6 +1804,7 @@ impl Ctl {
             for k in [
                 "sources",
                 "pendingSelectionSources",
+                "pendingOptimizedSelection",
                 "cfIps",
                 "prevCfIps",
                 "cfLines",
@@ -2693,8 +2714,11 @@ impl Ctl {
             MANUAL_SOURCE => Some(&nodes),
             _ => g.parsed.get(id),
         };
-        if !changes.is_empty() {
+        // Even an insertion can take a copy's old name without renaming any base.
+        if !changes.is_empty() || nodes.len() > old_nodes.len() {
             Self::map_optimized_refs(&g, &settings, candidate_nodes, &mut changes);
+        }
+        if !changes.is_empty() {
             settings.update_node_refs(&changes).map_err(Self::manual_err)?;
         }
         // An edit can invalidate a selected CF copy even when the base tag is unchanged.
@@ -2910,6 +2934,12 @@ impl Ctl {
             }
         }
         let previous = g.settings.clone();
+        // A literal added or removed by this edit can change a generated tag.
+        // Capture its origin while the old node lists are still available.
+        if g.settings.effective_selection().is_some() && !g.settings.cf_ips.is_empty() {
+            g.settings.pending_optimized_selection =
+                Self::selection_source(&g.settings, |id| g.parsed.get(id)).and_then(|m| m.copy);
+        }
         let old_content = (!replaced.is_empty()).then(|| {
             let nodes: Vec<_> = replaced.iter().filter_map(|id| g.parsed.remove_entry(*id)).collect();
             (nodes, g.masked.clone(), g.group_current.clone(), g.group_available.clone())
@@ -3067,8 +3097,9 @@ impl Ctl {
     fn selection_source<'s, 'n>(
         settings: &'s Settings,
         nodes_for: impl Fn(&str) -> Option<&'n Vec<Node>>,
-    ) -> Option<(&'s SourceMeta, bool)> {
+    ) -> Option<SelectionMatch<'s>> {
         let selected = settings.selected.as_ref()?;
+        let wanted = settings.pending_optimized_selection.as_ref();
         let core = CoreVersion::parse(&settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
         let resolve = |enabled: bool| {
             // An opt-in permits a new manual choice. A restored tag alone must not
@@ -3083,9 +3114,14 @@ impl Ctl {
                 .iter()
                 .filter(|s| s.enabled == enabled)
                 .flat_map(|s| nodes_for(&s.id).into_iter().flatten().map(move |n| (s, n)));
-            // Literal tags take precedence. Only a generated name needs the full set of originals.
-            if let Some((source, node)) = originals.clone().find(|(_, n)| &n.name == selected) {
-                return Some((source, selectable(node)));
+            // A literal can take a copy's previous name. Only prefer it for tag-only choices.
+            if let Some(id) = wanted {
+                // Avoid expanding the entire pool while the owner is still uncached.
+                if settings.source(&id.source_id)?.enabled != enabled || nodes_for(&id.source_id).is_none() {
+                    return None;
+                }
+            } else if let Some((source, node)) = originals.clone().find(|(_, n)| &n.name == selected) {
+                return Some(SelectionMatch { source, tag: node.name.clone(), eligible: selectable(node), copy: None });
             }
             if settings.cf_ips.is_empty() {
                 return None;
@@ -3094,10 +3130,19 @@ impl Ctl {
             subscription::dedupe_names(&mut nodes);
             let ips: Vec<_> = settings.cf_ips.iter().filter_map(|ip| ip.ip.parse().ok()).collect();
             let selection = settings.cf_selection();
-            let (copy, origin) = cfip::iter_expanded(&nodes, &selection, &ips).find(|(n, _)| &n.name == selected)?;
-            let (_, base) = origin?;
-            let (source, _) = originals.find(|(_, n)| n.name == base)?;
-            Some((source, selectable(&copy)))
+            let (copy, origin) = cfip::iter_expanded(&nodes, &selection, &ips).find(|(node, origin)| match wanted {
+                Some(id) => *origin == Some((id.index, id.base.as_str())),
+                None => &node.name == selected,
+            })?;
+            let (index, base) = origin?;
+            let (source, _) =
+                originals.find(|(s, n)| n.name == base && wanted.is_none_or(|id| id.source_id == s.id))?;
+            Some(SelectionMatch {
+                source,
+                tag: copy.name.clone(),
+                eligible: selectable(&copy),
+                copy: Some(OptimizedSelection { source_id: source.id.clone(), base: base.to_owned(), index }),
+            })
         };
         // A disabled source can explain a saved tag, but it cannot displace a live match.
         resolve(true).or_else(|| resolve(false))
@@ -3106,29 +3151,71 @@ impl Ctl {
     /// Validate the settings and node lists that will be committed together. Refresh installs
     /// the parsed body before this check, so the decision rolls back with the rest of the edit.
     fn normalize_selection<'a>(settings: &mut Settings, nodes_for: impl Fn(&str) -> Option<&'a Vec<Node>>) {
-        let Some(tag) = &settings.selected else {
-            settings.pending_selection_sources.clear();
+        let Some(tag) = settings
+            .selected
+            .as_deref()
+            .filter(|tag| singbox::valid_node_tag_syntax(tag) && !singbox::is_reserved_node_tag(tag))
+        else {
+            settings.selected = None;
+            settings.clear_pending_selection();
             return;
         };
         let pending = &settings.pending_selection_sources;
+        let missing = |s: &SourceMeta| Self::is_refreshable_url(s) && nodes_for(&s.id).is_none();
         // An unrelated source can temporarily generate a Cloudflare copy with the same
         // tag as an absent literal. Only a candidate source can resolve the preference.
-        if let Some((_, eligible)) = Self::selection_source(settings, &nodes_for)
-            .filter(|(source, _)| pending.is_empty() || pending.contains(&source.id))
+        if let Some(found) = Self::selection_source(settings, &nodes_for)
+            .filter(|m| pending.is_empty() || pending.contains(&m.source.id))
         {
-            settings.pending_selection_sources.clear();
-            if !eligible {
-                settings.selected = None;
+            // Tag-only backups can still be waiting for the literal itself.
+            if found.copy.is_none()
+                || settings.pending_optimized_selection.is_some()
+                || !pending.iter().any(|id| settings.source(id).is_some_and(missing))
+            {
+                settings.selected = found.eligible.then_some(found.tag);
+                settings.clear_pending_selection();
+                return;
             }
-            return;
         }
+        // Older backups lack copy identity. A fetched owner can still produce a
+        // numbered tag once another URL supplies the conflicting literal. Keep
+        // that owner eligible, but never select a different tag by guesswork.
+        let legacy_base = if !pending.is_empty()
+            && settings.pending_optimized_selection.is_none()
+            && settings.sources.iter().any(missing)
+        {
+            Self::legacy_copy_base(settings, tag)
+        } else {
+            None
+        };
         let mut pending = std::mem::take(&mut settings.pending_selection_sources);
-        pending.retain(|id| settings.source(id).is_some_and(Self::is_refreshable_url) && nodes_for(id).is_none());
-        if pending.is_empty() || !singbox::valid_node_tag_syntax(tag) || singbox::is_reserved_node_tag(tag) {
+        pending.retain(|id| {
+            if !settings.source(id).is_some_and(Self::is_refreshable_url) {
+                return false;
+            }
+            nodes_for(id).is_none_or(|nodes| {
+                legacy_base.is_some_and(|base| nodes.iter().any(|n| n.name == base && settings.cf_selection().is_cf(n)))
+            })
+        });
+        if pending.is_empty() {
             settings.selected = None;
+            settings.pending_optimized_selection = None;
         } else {
             settings.pending_selection_sources = pending;
         }
+    }
+
+    fn legacy_copy_base<'a>(settings: &Settings, tag: &'a str) -> Option<&'a str> {
+        let (base, tail) = tag.rsplit_once("-优选")?;
+        let index = if let Some((index, suffix)) = tail.split_once(" (") {
+            suffix.strip_suffix(')')?.parse::<usize>().ok().filter(|n| *n >= 2)?;
+            index
+        } else {
+            tail
+        };
+        let index = index.parse::<u8>().ok()?.checked_sub(1)?;
+        settings.cf_ips.iter().filter_map(|ip| ip.ip.parse::<Ipv4Addr>().ok()).nth(usize::from(index))?;
+        Some(base)
     }
 
     fn prepare_sources_changed(&self) {
@@ -3428,7 +3515,7 @@ impl Ctl {
                 m.enabled = p.sources.iter().any(|x| x == &m.id);
             }
             if g.settings.selected != p.selected {
-                g.settings.pending_selection_sources.clear();
+                g.settings.clear_pending_selection();
                 g.settings.selected = p.selected;
             }
             g.settings.routing = p.routing;
@@ -3730,10 +3817,13 @@ impl Ctl {
             // Preserve ownership as URL bodies will not be in the backup. Another source can
             // refresh first, and finding no match there says nothing about this selection.
             if with_secrets && settings.pending_selection_sources.is_empty() {
-                if let Some((source, true)) = Self::selection_source(&settings, |id| g.parsed.get(id)) {
+                if let Some(SelectionMatch { source, copy, eligible: true, .. }) =
+                    Self::selection_source(&settings, |id| g.parsed.get(id))
+                {
                     if source.origin == "url" {
                         settings.pending_selection_sources.push(source.id.clone());
                     }
+                    settings.pending_optimized_selection = copy;
                 }
             }
             (settings, g.has_upload_key, g.isp_has_password)
@@ -4072,8 +4162,8 @@ impl Ctl {
             // Keep this attempt on the last working line even if a refresh just resolved
             // the saved preference. Only override the snapshot used to build this config.
             if let Some(line) = &g.startup_line {
-                settings.selected = Some(line.clone());
-                settings.pending_selection_sources.clear();
+                settings.selected = Some(line.target.clone());
+                settings.clear_pending_selection();
             }
             (settings, ns, sids, g.pins.clone(), g.corp_vpns.clone(), effective_ai_state, concrete)
         };
@@ -4327,7 +4417,14 @@ impl Ctl {
     // ── connection ──
 
     pub fn connect(&self) {
-        self.connect_inner(None);
+        let attempt = {
+            let mut g = self.lock();
+            if matches!(g.conn.as_str(), "connecting" | "on") {
+                return;
+            }
+            Self::begin_connect(&mut g)
+        };
+        self.run_connect(attempt);
     }
 
     /// 开机静默启动（`--tray`）时按历史记录自动连回上次连接成功的线路。
@@ -4337,74 +4434,71 @@ impl Ctl {
     /// - 仅连回上次真实连接成功的线路（`lastConnectedLine`），绝不在历史线路失效或与链式入口冲突时擅自切换；
     /// - 仅尝试一次，失败时给出非阻塞通知，并恢复原有的选线偏好（不永久篡改 `selected`）。
     pub fn auto_connect_on_startup(&self) -> Result<(), String> {
-        let target = {
-            let g = self.lock();
-            if !g.settings.autostart || !g.settings.auto_connect_on_start {
-                return Ok(());
-            }
-            if matches!(g.conn.as_str(), "connecting" | "on") {
-                return Ok(());
-            }
-            let Some(last) = g.settings.last_connected_line.clone() else {
-                log::info!("autostart connect skipped: no previously connected line recorded");
-                return Ok(());
-            };
-            let core =
-                CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
-            let (_, source_ids) = Self::all_nodes_with_source(&g);
-            let nodes = Self::expanded_nodes(&g);
-            let usable = nodes.iter().find(|n| n.name == last).is_some_and(|n| {
-                Self::node_skip_reason(&g, n, &core).is_none()
-                    && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
-            });
-            if !usable {
-                let msg = format!("上次连接成功的线路「{last}」当前不可用，已跳过开机自动连接");
-                log::warn!("autostart connect aborted: {msg}");
-                drop(g);
-                self.toast("开机自动连接已跳过", Some(msg.clone()), "warn");
-                return Err(msg);
-            }
-            last
-        };
-        log::info!("autostart connect: restoring last connected line '{target}'");
-        self.connect_inner(Some(target));
+        if let Some(attempt) = self.begin_startup_connect()? {
+            self.run_connect(attempt);
+        }
         Ok(())
     }
 
-    fn connect_inner(&self, startup_line: Option<String>) {
-        let startup_attempt = startup_line.is_some();
-        let (retry, epoch, restore_on_fail) = {
-            let mut g = self.lock();
-            if matches!(g.conn.as_str(), "connecting" | "on") {
-                return;
-            }
-            // `down` means protection is already holding. A failed retry must not Stop the core
-            // and must not leave `down` for `off` unless the user confirmed a disconnect.
-            let retry = g.conn == "down";
-            let restore_on_fail = startup_line.and_then(|line| {
-                if g.settings.pending_selection_sources.is_empty() {
-                    let previous = g.settings.selected.replace(line.clone());
-                    Some((line, previous))
-                } else {
-                    g.startup_line = Some(line);
-                    None
-                }
-            });
-            g.conn = "connecting".into();
-            // A retry keeps the current generation so the running core's monitor stays up if
-            // start_core fails before replacing it. A first connect invalidates any old monitor.
-            if !retry {
-                g.gen += 1;
-                g.reset_group_runtime();
-            }
-            if g.settings.ai_guard.enabled {
-                g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
-                g.ai_guard.observed_egress_ip = None;
-                g.ai_guard.reason = None;
-                g.ai_guard.corp_vpn_conflict = None;
-            }
-            (retry, g.gen, restore_on_fail)
+    fn begin_startup_connect(&self) -> Result<Option<ConnectAttempt>, String> {
+        let mut g = self.lock();
+        if !g.settings.autostart || !g.settings.auto_connect_on_start {
+            return Ok(None);
+        }
+        if matches!(g.conn.as_str(), "connecting" | "on") {
+            return Ok(None);
+        }
+        let Some(last) = g.settings.last_connected_line.clone() else {
+            log::info!("autostart connect skipped: no previously connected line recorded");
+            return Ok(None);
         };
+        let core =
+            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
+        let (_, source_ids) = Self::all_nodes_with_source(&g);
+        let nodes = Self::expanded_nodes(&g);
+        let usable = nodes.iter().find(|n| n.name == last).is_some_and(|n| {
+            Self::node_skip_reason(&g, n, &core).is_none() && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+        });
+        if !usable {
+            let msg = format!("上次连接成功的线路「{last}」当前不可用，已跳过开机自动连接");
+            log::warn!("autostart connect aborted: {msg}");
+            drop(g);
+            self.toast("开机自动连接已跳过", Some(msg.clone()), "warn");
+            return Err(msg);
+        }
+        // Validate, capture the pending preference and claim the attempt under
+        // one lock. A refresh may resolve the preference as soon as we release it.
+        g.startup_line = Some(StartupLine {
+            target: last.clone(),
+            previous: g.settings.selected.clone(),
+            had_pending_selection: !g.settings.pending_selection_sources.is_empty(),
+        });
+        let attempt = Self::begin_connect(&mut g);
+        drop(g);
+        log::info!("autostart connect: restoring last connected line '{last}'");
+        Ok(Some(attempt))
+    }
+
+    fn begin_connect(g: &mut Inner) -> ConnectAttempt {
+        // A failed retry must keep protection in place until a confirmed disconnect.
+        let retry = g.conn == "down";
+        g.conn = "connecting".into();
+        // A retry keeps the current generation so the running core's monitor stays up if
+        // start_core fails before replacing it. A first connect invalidates any old monitor.
+        if !retry {
+            g.gen += 1;
+            g.reset_group_runtime();
+        }
+        if g.settings.ai_guard.enabled {
+            g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
+            g.ai_guard.observed_egress_ip = None;
+            g.ai_guard.reason = None;
+            g.ai_guard.corp_vpn_conflict = None;
+        }
+        ConnectAttempt { retry, epoch: g.gen, startup: g.startup_line.is_some() }
+    }
+
+    fn run_connect(&self, ConnectAttempt { retry, epoch, startup }: ConnectAttempt) {
         self.emit();
         let me = self.clone();
         std::thread::spawn(move || {
@@ -4417,11 +4511,6 @@ impl Ctl {
                     return;
                 }
                 g.startup_line = None;
-                if let Some((locked, previous)) = restore_on_fail {
-                    if g.settings.selected.as_ref() == Some(&locked) {
-                        g.settings.selected = previous;
-                    }
-                }
                 g.conn_stage = String::new();
                 if retry {
                     g.conn = "down".into();
@@ -4457,7 +4546,7 @@ impl Ctl {
                         me.restore_system_proxy();
                     }
                 }
-                if startup_attempt {
+                if startup {
                     me.toast("开机自动连接失败", Some(u.msg), "warn");
                 } else {
                     me.toast(&u.msg, None, "bad");
@@ -4820,7 +4909,18 @@ impl Ctl {
                 return Err("cancelled".into());
             }
             g.clash = Some(clash.clone());
-            g.startup_line = None;
+            if let Some(startup) = g.startup_line.take() {
+                // Preserve normal successful startup selection, but never replace
+                // a restored preference or an intervening user choice.
+                if !startup.had_pending_selection
+                    && g.settings.pending_selection_sources.is_empty()
+                    && g.settings.selected == startup.previous
+                    && selection_applied
+                    && selected.as_ref() == Some(&startup.target)
+                {
+                    g.settings.selected = Some(startup.target);
+                }
+            }
             g.conn = "on".into();
             g.conn_stage = String::new();
             g.pending_reload = false;
@@ -5492,7 +5592,7 @@ impl Ctl {
                     return Err(ue(&r));
                 }
             }
-            g.settings.pending_selection_sources.clear();
+            g.settings.clear_pending_selection();
             g.settings.selected = id;
             (g.settings.selected.clone(), matches!(g.conn.as_str(), "connecting" | "on" | "down"))
         };

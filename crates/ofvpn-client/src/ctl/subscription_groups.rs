@@ -52,6 +52,9 @@ impl Inner {
         let pending = &self.settings.pending_selection_sources;
         if !pending.is_empty() && !pending.iter().any(|owner| owner == id) {
             used.extend(self.settings.selected.iter().cloned());
+            if let Some(copy) = &self.settings.pending_optimized_selection {
+                used.insert(copy.base.clone());
+            }
         }
         for group in self
             .settings

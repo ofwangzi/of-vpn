@@ -1,7 +1,8 @@
 //! Don't put key-like literals in tests; generate them.
 //!
-//! All values here are deterministic, fictitious test data. Write fixtures with
-//! [[fake:name]] placeholders and expand them with fx at runtime.
+//! Write fixtures with [[fake:name]] placeholders and expand them with fx at runtime.
+//! Random values are generated when a template is first used. Shared values
+//! also match across templates, so redaction tests can check for leaks.
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -29,8 +30,18 @@ fn sha(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
 }
 
+fn random_value() -> String {
+    // An unquoted YAML scalar must stay a string even if all random digits are decimal.
+    format!("t{}", hex::encode(rand::random::<[u8; 16]>()))
+}
+
 fn value(name: &str) -> String {
     match name {
+        "random" => random_value(),
+        "shared" => {
+            static VALUE: LazyLock<String> = LazyLock::new(random_value);
+            VALUE.clone()
+        }
         "uuid" => ["11111111", "2222", "4333", "8444", "555555555555"].join("-"),
         "uuid-one" => ["11111111", "1111", "1111", "1111", "111111111111"].join("-"),
         "uuid-two" => ["22222222", "2222", "2222", "2222", "222222222222"].join("-"),
